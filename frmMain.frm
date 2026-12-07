@@ -884,11 +884,10 @@ Private Function JobUnsaved(ByVal j As Long) As Boolean
   JobUnsaved = (JobTextOf(j) <> m_Jobs(j).SavedText)
 End Function
 
-'The row's Save button (owner, 2026-12-07): saves only job j. The file gets job j as it is now and every
-'other job as it was saved (new jobs not yet, deleted ones still); the rest is for the question on closing.
-Private Sub SaveOneJob(ByVal j As Long)
+'The jobs file as it is saved now, with job j (0 = none) as it is now: every other job as it was saved
+'(new jobs not, the saved jobs in m_Gone still).
+Private Function SavedFileText(ByVal j As Long) As String
   Dim t As String, i As Long, s As String
-  If (j < 1) Or (j > m_JobCount) Or m_NoSave Then Exit Sub
   t = (JOBS_HEAD & vbCrLf)
   For i = 1 To m_JobCount
     If i = j Then s = JobTextOf(i) Else s = m_Jobs(i).SavedText
@@ -897,6 +896,15 @@ Private Sub SaveOneJob(ByVal j As Long)
   For i = 1 To m_GoneCount
     t = (t & vbCrLf & m_Gone(i))
   Next
+  SavedFileText = t
+End Function
+
+'The row's Save button (owner, 2026-12-07): saves only job j. The file gets job j as it is now and every
+'other job as it was saved (new jobs not yet, deleted ones still); the rest is for the question on closing.
+Private Sub SaveOneJob(ByVal j As Long)
+  Dim t As String
+  If (j < 1) Or (j > m_JobCount) Or m_NoSave Then Exit Sub
+  t = SavedFileText(j)
   If SaveJobsFile(t) Then
     m_Jobs(j).SavedText = JobTextOf(j)
     m_JobsSaved = t
@@ -1222,22 +1230,32 @@ Private Function IsLive(ByVal Index As Long) As Boolean
   IsLive = (m_Jobs(Index).Slot > 0) And (m_Jobs(Index).JobID <> 0)
 End Function
 
+'Deleting a job is immediate and permanent (owner, 2026-12-07): a saved job is taken out of the jobs file at
+'once, without a question on closing. Only the deletion is written: the other jobs stay in the file as
+'they were saved, so their unsaved changes still come to the question.
 Private Sub DeleteJob(ByVal Index As Long)
-  Dim i As Long
+  Dim i As Long, st As String, t As String
   If (Index < 1) Or (Index > m_JobCount) Then Exit Sub
   If IsActive(Index) Then Exit Sub
   StopCounting
-  'A saved job stays in the file until everything is saved (a row's Save saves only its own job).
-  If Len(m_Jobs(Index).SavedText) > 0 Then
-    m_GoneCount = (m_GoneCount + 1)
-    ReDim Preserve m_Gone(0 To m_GoneCount)
-    m_Gone(m_GoneCount) = m_Jobs(Index).SavedText
-  End If
+  st = m_Jobs(Index).SavedText
   For i = Index To (m_JobCount - 1)
     m_Jobs(i) = m_Jobs(i + 1)
   Next
   m_JobCount = (m_JobCount - 1)
   ReDim Preserve m_Jobs(0 To m_JobCount)
+  If (Len(st) > 0) And (m_NoSave = False) Then
+    t = SavedFileText(0)
+    If SaveJobsFile(t) Then
+      m_JobsSaved = t
+    Else
+      'The file can't be written now: it stays there until all is saved (the question on closing).
+      m_GoneCount = (m_GoneCount + 1)
+      ReDim Preserve m_Gone(0 To m_GoneCount)
+      m_Gone(m_GoneCount) = st
+      ShowStatus ("Deleted, but it could not be removed from " & JobsFilePath() & " yet: it is asked about on closing.")
+    End If
+  End If
   If m_JobCount = 0 Then
     m_Selected = 0
     m_JobTop = 0

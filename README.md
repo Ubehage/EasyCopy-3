@@ -1,4 +1,4 @@
-# EasyCopy3 (0.9.0, working preview)
+# EasyCopy3 (0.9.1, working preview)
 
 A small, **portable** file copier for Windows. It copies files and folders as
 fast as the disks allow, handles every error on the way, and always lets the copy go on, even when the
@@ -75,7 +75,7 @@ the same promise.
    end". The window closes by itself when the job is done; the job list shows the result.
 
 **Saving jobs:** a job with unsaved changes gets a **Save** button when you point at it in the list. When
-you close EasyCopy3 with unsaved changes, it asks whether to save them. If the PC is shut down while there
+you close EasyCopy3 with unsaved changes, it asks whether to save them. Deleting a job is saved at once. If the PC is shut down while there
 are unsaved changes, they are kept as a draft and come back, still unsaved, the next time you start
 EasyCopy3.
 
@@ -127,6 +127,10 @@ program, and could hang on a bad spot when told to ignore errors. EasyCopy3:
 ---
 
 ## Recent changes
+
+(0.9.1):
+- Deleting a job is immediate and permanent: it is removed from the saved jobs at once, with no question
+  on closing.
 
 (0.9.0):
 - First working preview.
