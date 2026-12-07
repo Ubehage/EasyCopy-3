@@ -1,4 +1,4 @@
-# EasyCopy3 (0.9.1, working preview)
+# EasyCopy3 (0.9.2, working preview)
 
 A small, **portable** file copier for Windows. It copies files and folders as
 fast as the disks allow, handles every error on the way, and always lets the copy go on, even when the
@@ -95,8 +95,10 @@ those saved jobs.
 | The file is already in the target | Overwrite, Skip file, Cancel job |
 | A folder can't be read or made | Retry, Skip folder, Cancel job |
 
-The check boxes ("all errors of this kind", "all errors in this job") count only when you answer with
-Ignore (or Skip, where there is no Ignore), so a stray click can't turn them on.
+The two check boxes ("Do the same for all errors of this kind", "Do the same for all errors in this job")
+repeat the answer you click: Ignore, Skip or Overwrite. "All errors" covers the errors that have that
+answer; the others still ask. Retry and Cancel job answer only the error at hand. Turning "Ignore all
+errors" off in the copy window makes EasyCopy3 ask about every error again.
 
 ---
 
@@ -128,9 +130,12 @@ program, and could hang on a bad spot when told to ignore errors. EasyCopy3:
 
 ## Recent changes
 
+(0.9.2):
+- The error dialog's two check boxes now repeat the answer you click (Ignore, Skip or Overwrite) for all
+  errors of that kind, or for all errors, as promised. Before, they could only ignore.
+
 (0.9.1):
-- Deleting a job is immediate and permanent: it is removed from the saved jobs at once, with no question
-  on closing.
+- Deleting a job is immediate and permanent: it is removed from the saved jobs at once.
 
 (0.9.0):
 - First working preview.

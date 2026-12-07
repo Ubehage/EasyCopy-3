@@ -144,6 +144,7 @@ Dim m_LastTick As Long
 Dim m_Cancelled As Boolean         'Cancel job was answered
 Dim m_UseFindEx As Boolean
 Dim m_KindAnswer(1 To RUN_KINDS) As Long   'per COPYERR_* kind: the answer given for all of them, 0 = ask
+Dim m_AllAnswer As Long            'the error dialog's "all errors": that answer for every error that has it, 0 = ask
 
 '--- The job ---
 
@@ -154,9 +155,7 @@ Public Function RunJob() As Long
   m_UseFindEx = (((v And &HFF&) > 6) Or (((v And &HFF&) = 6) And (((v And &HFF00&) \ &H100&) >= 1)))
   RunStop = False
   m_Cancelled = False
-  For i = 1 To RUN_KINDS
-    m_KindAnswer(i) = 0
-  Next
+  RunClearAnswers
   RunFilesTotal = 0
   RunBytesTotal = 0
   RunFilesDone = 0
@@ -526,6 +525,10 @@ Public Function RunError(ByVal Kind As Long, Path As String, ByVal Offset As Cur
   If (Kind >= 1) And (Kind <= RUN_KINDS) Then a = m_KindAnswer(Kind)
   If a <> 0 Then
     'The error dialog's "all errors of this kind" (T2.3).
+  ElseIf (m_AllAnswer <> 0) And (Kind <> COPYERR_TARGETEXISTS) And ((CopyAnswersFor(Kind) And AnswerBit(m_AllAnswer)) <> 0) Then
+    'The error dialog's "all errors": only the errors that have that answer; the others still ask (owner,
+    '2026-12-07). An existing target is a question, not an error: it has its own box.
+    a = m_AllAnswer
   ElseIf m_Src.IgnoreErrors Or RunIgnoreAll Then
     Select Case Kind
       Case COPYERR_READ, COPYERR_TIMESTAMPS, COPYERR_ATTRIBUTES, COPYERR_DELETE
@@ -543,6 +546,21 @@ End Function
 'The error dialog's "all errors of this kind" (or "every existing file"): Answer from now on, without asking.
 Public Sub SetKindAnswer(ByVal Kind As Long, ByVal Answer As Long)
   If (Kind >= 1) And (Kind <= RUN_KINDS) Then m_KindAnswer(Kind) = Answer
+End Sub
+
+'The error dialog's "all errors": Answer from now on for every error that has it, without asking.
+Public Sub SetAllAnswer(ByVal Answer As Long)
+  m_AllAnswer = Answer
+End Sub
+
+'Forgets the answers the error dialog's check boxes gave: every error is asked about again (the copy
+'window's "Ignore all errors" turned off, and the start of a job).
+Public Sub RunClearAnswers()
+  Dim i As Long
+  For i = 1 To RUN_KINDS
+    m_KindAnswer(i) = 0
+  Next
+  m_AllAnswer = 0
 End Sub
 
 'Progress of the current file. Returns False to stop.

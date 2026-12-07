@@ -759,9 +759,12 @@ Private Sub cmdStop_Click()
   If m_Running Then RunStop = True
 End Sub
 
-'"Ignore all errors" can be turned on and off at any time (CLAUDE.md): from the next failure on.
+'"Ignore all errors" can be turned on and off at any time (CLAUDE.md): from the next failure on. Turned
+'off, every error is asked about again, also those the error dialog's check boxes answered (owner,
+'2026-12-07).
 Private Sub chkIgnore_Click()
   RunIgnoreAll = (chkIgnore.Value = vbChecked)
+  If RunIgnoreAll = False Then RunClearAnswers
 End Sub
 
 Private Sub chkShutdown_Click()

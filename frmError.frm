@@ -28,7 +28,7 @@ Begin VB.Form frmError
       Width           =   8580
       _ExtentX        =   15134
       _ExtentY        =   688
-      Caption         =   "Ignore all errors of this kind in this job"
+      Caption         =   "Do the same for all errors of this kind in this job"
    End
    Begin EasyCopy3.CheckBox chkAll
       Height          =   390
@@ -38,7 +38,7 @@ Begin VB.Form frmError
       Width           =   8580
       _ExtentX        =   15134
       _ExtentY        =   688
-      Caption         =   "Ignore all errors in this job"
+      Caption         =   "Do the same for all errors in this job"
    End
    Begin EasyCopy3.Button cmdRetry
       Height          =   600
@@ -117,10 +117,11 @@ Option Explicit
 'The error dialog (T2.3, D2, mock-up mockups/error-read.png): what failed, where, Windows' text, and only
 'the answers that fit the kind of failure (modCopy.CopyAnswersFor). Shown modal over the worker's window
 'by frmWorker.AskUser, so it pauses only its own job (D10).
-'Check boxes (D2): "... all errors of this kind" and "Ignore all errors", taken only with the Ignore answer;
-'for kinds that have no Ignore (open, create, write, folders) Skip takes its place, which is also what
-'"ignore errors" answers for them (modRun.RunError). An existing target has one check box instead: "do the
-'same for every existing file", taken with Overwrite or Skip file.
+'Check boxes (owner, 2026-12-07, as the Readme promises): "Do the same for all ... errors of this kind" and
+'"Do the same for all errors", taken with the answer clicked when it is Ignore, Skip or Overwrite. Retry
+'and Cancel job answer only this error (a standing Retry could loop on a bad spot), so the boxes are dimmed
+'while the mouse is on them. "All errors" covers only the errors that have that answer; the others still
+'ask (modRun.RunError). An existing target has one check box: "do the same for every existing file".
 'The text is drawn with DrawTextW (paths may have any characters). Stop of the job (RunStop) closes the
 'dialog with the answer that ends the file quickest. The close button does nothing: an answer is needed.
 
@@ -155,7 +156,9 @@ Private Declare Function ER_SendMessage Lib "user32" Alias "SendMessageW" (ByVal
 Dim m_Kind As Long
 Dim m_Allowed As Long
 Dim m_Answer As Long
-Dim m_HasAll As Boolean      'the "Ignore all errors" box is offered (not for an existing target)
+Dim m_HasAll As Boolean      'the "all errors" box is offered (not for an existing target)
+Dim m_HoverRetry As Boolean  'the mouse is on Retry / Cancel job: the check boxes are dimmed
+Dim m_HoverCancel As Boolean
 Dim m_FontHead As StdFont
 Dim m_FontText As StdFont
 
@@ -211,11 +214,12 @@ Friend Sub Setup(ByVal Kind As Long, Path As String, ByVal Offset As Currency, B
   If Kind = COPYERR_TARGETEXISTS Then
     chkKind.Caption = "Do the same for every existing file in this job"
     m_HasAll = False
-  ElseIf Has(COPYANSWER_IGNORE) Then
-    chkKind.Caption = ("Ignore all " & KindNoun(Kind) & " errors in this job")
   Else
-    chkKind.Caption = ("Skip all " & KindNoun(Kind) & " errors in this job")
+    chkKind.Caption = ("Do the same for all " & KindNoun(Kind) & " errors in this job")
+    chkAll.Caption = "Do the same for all errors in this job"
   End If
+  chkKind.Enabled = True
+  chkAll.Enabled = True
   chkKind.Move (MARGIN_PX * pX), (y * pY), ((w - (2 * MARGIN_PX)) * pX), (CHECK_H_PX * pY)
   y = (y + CHECK_H_PX + 4)
   chkAll.Visible = m_HasAll
@@ -223,13 +227,13 @@ Friend Sub Setup(ByVal Kind As Long, Path As String, ByVal Offset As Currency, B
     chkAll.Move (MARGIN_PX * pX), (y * pY), ((w - (2 * MARGIN_PX)) * pX), (CHECK_H_PX * pY)
     y = (y + CHECK_H_PX + 4)
   End If
-  If Kind = COPYERR_TARGETEXISTS Then
-    t = "The check box counts only when you click Overwrite or Skip file."
-  ElseIf Has(COPYANSWER_IGNORE) Then
-    t = "The check boxes count only when you click Ignore."
-  Else
-    t = ("The check boxes count only when you click " & SkipCaption(Kind) & ".")
-  End If
+  'Which answers the boxes go with: those of Overwrite, Ignore and Skip that this error has.
+  t = ""
+  If Has(COPYANSWER_OVERWRITE) Then t = "Overwrite"
+  If Has(COPYANSWER_IGNORE) Then t = (t & IIf(Len(t) > 0, " or ", "") & "Ignore")
+  If Has(COPYANSWER_SKIPFILE) Then t = (t & IIf(Len(t) > 0, " or ", "") & SkipCaption(Kind))
+  If m_HasAll Then t = ("The check boxes count when you click " & t & ".") Else t = ("The check box counts when you click " & t & ".")
+  If Has(COPYANSWER_RETRY) Then t = (t & " Retry and Cancel job answer only this error.") Else t = (t & " Cancel job ends the job.")
   y = (y + PaintText(t, (MARGIN_PX + 26), y, (w - (2 * MARGIN_PX) - 26), m_FontText, COLOR_TEXT_DISABLED, DT_WORDBREAK))
   y = (y + GAP_PX + 6)
   'The answers that fit, in a row: Retry, Overwrite, Ignore, Skip, Cancel job (red, last).
@@ -343,21 +347,16 @@ Private Function Explain(ByVal Kind As Long) As String
   End Select
 End Function
 
-'Does the answer take the check boxes? (D2: the Ignore answer, or what stands for it.)
+'Does the answer take the check boxes? Ignore, Skip and Overwrite do; Retry and Cancel job answer only this
+'error.
 Private Function TakesChecks(ByVal Answer As Long) As Boolean
-  If m_Kind = COPYERR_TARGETEXISTS Then
-    TakesChecks = ((Answer = COPYANSWER_OVERWRITE) Or (Answer = COPYANSWER_SKIPFILE))
-  ElseIf Has(COPYANSWER_IGNORE) Then
-    TakesChecks = (Answer = COPYANSWER_IGNORE)
-  Else
-    TakesChecks = (Answer = COPYANSWER_SKIPFILE)
-  End If
+  TakesChecks = ((Answer = COPYANSWER_IGNORE) Or (Answer = COPYANSWER_SKIPFILE) Or (Answer = COPYANSWER_OVERWRITE))
 End Function
 
 Private Sub Answered(ByVal Answer As Long)
   If TakesChecks(Answer) Then
     If chkKind.Value = vbChecked Then SetKindAnswer m_Kind, Answer
-    If m_HasAll And (chkAll.Value = vbChecked) Then RunIgnoreAll = True
+    If m_HasAll And (chkAll.Value = vbChecked) Then SetAllAnswer Answer
   End If
   m_Answer = Answer
   tmrStop.Enabled = False
@@ -382,6 +381,23 @@ End Sub
 
 Private Sub cmdCancel_Click()
   Answered COPYANSWER_CANCELJOB
+End Sub
+
+'Retry and Cancel job don't take the check boxes: dimmed while the mouse is on them.
+'Each button's own state: going straight from one to the other, the enter may come before the leave.
+Private Sub cmdRetry_HoverChanged(ByVal Hovering As Boolean)
+  m_HoverRetry = Hovering
+  DimChecks
+End Sub
+
+Private Sub cmdCancel_HoverChanged(ByVal Hovering As Boolean)
+  m_HoverCancel = Hovering
+  DimChecks
+End Sub
+
+Private Sub DimChecks()
+  chkKind.Enabled = Not (m_HoverRetry Or m_HoverCancel)
+  chkAll.Enabled = Not (m_HoverRetry Or m_HoverCancel)
 End Sub
 
 'The job is being stopped: the answer that ends the file quickest, without the check boxes.

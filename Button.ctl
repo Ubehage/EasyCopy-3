@@ -71,6 +71,7 @@ Dim ButtonRect As RECT
 Dim TextPos As POINTAPI
 
 Public Event Click()
+Public Event HoverChanged(ByVal Hovering As Boolean)   'the mouse came onto the button or left it
 
 Public Property Get Caption() As String
   Caption = m_Caption
@@ -321,6 +322,7 @@ Private Sub StartHover(Optional DoNotRefresh As Boolean = False, Optional ForceR
   If m_Hovering = False Then
     m_Hovering = True
     If DoNotRefresh = False Then r = True
+    RaiseEvent HoverChanged(True)
   End If
   If (r = True Or ForceRefresh = True) Then
     Refresh
@@ -336,6 +338,7 @@ Private Sub EndHover(Optional DoNotRefresh As Boolean = False, Optional ForceRef
   If m_Hovering = True Then
     m_Hovering = False
     If DoNotRefresh = False Then r = True
+    RaiseEvent HoverChanged(False)
   End If
   If (r = True Or ForceRefresh = True) Then Refresh
   If m_IsCapturing = False Or m_MouseIsDown = True Then Exit Sub
@@ -405,12 +408,14 @@ Private Sub IMouseClient_MouseEnter()
   If m_Enabled = False Then Exit Sub
   m_Hovering = True
   Refresh
+  RaiseEvent HoverChanged(True)
 End Sub
 
 Private Sub IMouseClient_MouseExit()
   If m_Hovering = False Then Exit Sub
   m_Hovering = False
   Refresh
+  RaiseEvent HoverChanged(False)
 End Sub
 
 Private Sub IMouseClient_MouseMove(ByVal X As Long, ByVal Y As Long)
