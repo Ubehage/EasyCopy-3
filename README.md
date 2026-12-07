@@ -1,6 +1,6 @@
 # EasyCopy3 (0.9.0, working preview)
 
-A small, **100% portable** file copier for Windows that **never gives up**. It copies files and folders as
+A small, **portable** file copier for Windows. It copies files and folders as
 fast as the disks allow, handles every error on the way, and always lets the copy go on, even when the
 source is a dying disk.
 
