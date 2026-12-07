@@ -1,0 +1,550 @@
+Attribute VB_Name = "modCopy"
+Option Explicit
+
+'The copy engine, one file at a time (T2.1). Self-contained: needs only ICopyClient.cls.
+'
+'  - Small files (under 1 MB) go through Windows' CopyFileExW, which T0.4 measured 7-8 times faster than own
+'    reads and writes for them. If it fails for any reason, the file goes to the own engine, which reads it
+'    again and reports the failure as its own (cheap for a small file).
+'  - Big files: the own engine, 4 MB blocks, unbuffered (FILE_FLAG_NO_BUFFERING, an aligned buffer from
+'    VirtualAlloc) where the drive's sector size allows it, else buffered. The last block of an unbuffered
+'    target is written padded to whole sectors and the file then cut to its exact size.
+'  - The source is only ever opened for reading and shared for everything (read, write, delete), with
+'    OPEN_EXISTING: nothing on it is created, changed or locked.
+'  - Unicode names and paths over 260 characters (\\?\ paths, LongPath), 64-bit sizes and offsets.
+'  - Every failure goes to the client (ICopyClient.CopyError) with its kind, path, offset and Windows error,
+'    and the engine does what it answers. It never retries on its own, so it can't loop on a failing spot.
+'  - An ignored read error (D8) cuts the file off at the failing point: the failed 4 MB block is read again
+'    in 4 KB pieces up to the first piece that fails, so everything before the bad spot is saved at the
+'    cost of one more failing read. The rest of the file is not read. A cut file keeps the time it was
+'    written (not the source's), so it never looks complete.
+'  - When the data is done: the source's timestamps (created, accessed, written) and attributes (read-only,
+'    hidden, system, archive, not indexed), or plain attributes with ResetAttributes (as v2).
+'
+'Sizes and offsets are "raw" Currency: the Currency's 64-bit integer is the number of bytes (value =
+'bytes / 10000), so it can be passed to the API as a LARGE_INTEGER as it is.
+
+Public Const COPYERR_OPENSOURCE As Long = 1    'the source can't be opened or read at all
+Public Const COPYERR_READ As Long = 2          'a read failed (Offset: where the failed block starts)
+Public Const COPYERR_CREATETARGET As Long = 3  'the target can't be created
+Public Const COPYERR_WRITE As Long = 4         'a write failed (disk full, drive gone, ...)
+Public Const COPYERR_TIMESTAMPS As Long = 5    'the timestamps could not be set
+Public Const COPYERR_ATTRIBUTES As Long = 6    'the attributes could not be set
+'Kinds of the job runner (modRun, T2.2), asked through CopyAsk:
+Public Const COPYERR_TARGETEXISTS As Long = 7  'the target exists and Overwrite is off (WinError 0)
+Public Const COPYERR_DELETE As Long = 8        'a source file or folder could not be deleted ("delete source")
+Public Const COPYERR_LISTFOLDER As Long = 9    'a source folder could not be listed
+Public Const COPYERR_CREATEFOLDER As Long = 10 'a target folder could not be created
+
+Public Const COPYANSWER_RETRY As Long = 1
+Public Const COPYANSWER_IGNORE As Long = 2     'read: cut the file off here (D8); timestamps/attributes: go on
+Public Const COPYANSWER_SKIPFILE As Long = 3   'the file is not copied; a part already written is removed
+Public Const COPYANSWER_CANCELJOB As Long = 4  'as Skip file, and the job ends
+Public Const COPYANSWER_OVERWRITE As Long = 5  'only for COPYERR_TARGETEXISTS
+
+Public Const COPYRESULT_DONE As Long = 0
+Public Const COPYRESULT_CUTOFF As Long = 1     'copied up to a read error, the rest is lost
+Public Const COPYRESULT_SKIPPED As Long = 2
+Public Const COPYRESULT_CANCELLED As Long = 3  'the client answered Cancel job
+Public Const COPYRESULT_STOPPED As Long = 4    'the client's CopyProgress returned False
+
+Public Const COPYMETHOD_WINDOWS As Long = 1    'CopyFileExW
+Public Const COPYMETHOD_OWN As Long = 2
+
+Public Type COPY_RESULT
+  Status As Long       'COPYRESULT_*
+  Method As Long       'COPYMETHOD_* that wrote the target (0 = none)
+  Size As Currency     'the source's size (raw)
+  Copied As Currency   'bytes in the target (raw)
+  Lost As Currency     'bytes of a cut file not copied (raw)
+  Errors As Long       'failures reported to the client for this file
+End Type
+
+Private Const BLOCK_SIZE As Long = 4194304     '4 MB
+Private Const PIECE_SIZE As Long = 4096        'reads after a failed block (D8)
+Private Const ALIGN_SIZE As Long = 4096        'unbuffered I/O: offsets and lengths are multiples of this
+Private Const SMALL_FILE_RAW As Currency = 104.8576@   '1 MB
+
+Private Const GENERIC_READ As Long = &H80000000
+Private Const GENERIC_WRITE As Long = &H40000000
+Private Const FILE_WRITE_ATTRIBUTES As Long = &H100
+Private Const FILE_SHARE_ALL As Long = &H7
+Private Const FILE_SHARE_READWRITE As Long = &H3   'the target: SetSize may open a second handle to it
+Private Const CREATE_ALWAYS As Long = 2
+Private Const OPEN_EXISTING As Long = 3
+Private Const FILE_FLAG_NO_BUFFERING As Long = &H20000000
+Private Const FILE_FLAG_SEQUENTIAL_SCAN As Long = &H8000000
+Private Const INVALID_HANDLE_VALUE As Long = -1
+Private Const INVALID_FILE_ATTRIBUTES As Long = -1
+Private Const FILE_BEGIN As Long = 0
+Private Const FILE_ATTRIBUTE_READONLY As Long = &H1
+Private Const FILE_ATTRIBUTE_HIDDEN As Long = &H2
+Private Const FILE_ATTRIBUTE_SYSTEM As Long = &H4
+Private Const FILE_ATTRIBUTE_ARCHIVE As Long = &H20
+Private Const FILE_ATTRIBUTE_NORMAL As Long = &H80
+Private Const FILE_ATTRIBUTE_NOT_CONTENT_INDEXED As Long = &H2000
+Private Const MEM_COMMIT As Long = &H1000
+Private Const MEM_RESERVE As Long = &H2000
+Private Const MEM_RELEASE As Long = &H8000&
+Private Const PAGE_READWRITE As Long = &H4
+Private Const PROGRESS_CANCEL As Long = 1
+Private Const ERROR_INVALID_PARAMETER As Long = 87
+Private Const ERROR_NOT_ENOUGH_MEMORY As Long = 8
+Private Const ERROR_REQUEST_ABORTED As Long = 1235
+
+Private Type CP_FILETIME
+  Low As Long
+  High As Long
+End Type
+
+Private Type CP_FILEDATA          'WIN32_FILE_ATTRIBUTE_DATA
+  Attributes As Long
+  Created As CP_FILETIME
+  Accessed As CP_FILETIME
+  Written As CP_FILETIME
+  SizeHigh As Long
+  SizeLow As Long
+End Type
+
+Private Type CP_LONGS
+  Low As Long
+  High As Long
+End Type
+
+Private Type CP_CUR
+  Value As Currency
+End Type
+
+Private Declare Function CP_CreateFileW Lib "kernel32" Alias "CreateFileW" (ByVal lpFileName As Long, ByVal dwDesiredAccess As Long, ByVal dwShareMode As Long, ByVal lpSecurityAttributes As Long, ByVal dwCreationDisposition As Long, ByVal dwFlagsAndAttributes As Long, ByVal hTemplateFile As Long) As Long
+Private Declare Function CP_ReadFile Lib "kernel32" Alias "ReadFile" (ByVal hFile As Long, ByVal lpBuffer As Long, ByVal nNumberOfBytesToRead As Long, lpNumberOfBytesRead As Long, ByVal lpOverlapped As Long) As Long
+Private Declare Function CP_WriteFile Lib "kernel32" Alias "WriteFile" (ByVal hFile As Long, ByVal lpBuffer As Long, ByVal nNumberOfBytesToWrite As Long, lpNumberOfBytesWritten As Long, ByVal lpOverlapped As Long) As Long
+Private Declare Function CP_SetFilePointerEx Lib "kernel32" Alias "SetFilePointerEx" (ByVal hFile As Long, ByVal liDistanceToMove As Currency, ByVal lpNewFilePointer As Long, ByVal dwMoveMethod As Long) As Long
+Private Declare Function CP_SetEndOfFile Lib "kernel32" Alias "SetEndOfFile" (ByVal hFile As Long) As Long
+Private Declare Function CP_SetFileTime Lib "kernel32" Alias "SetFileTime" (ByVal hFile As Long, lpCreationTime As Any, lpLastAccessTime As Any, lpLastWriteTime As Any) As Long
+Private Declare Function CP_CloseHandle Lib "kernel32" Alias "CloseHandle" (ByVal hObject As Long) As Long
+Private Declare Function CP_GetFileAttributesW Lib "kernel32" Alias "GetFileAttributesW" (ByVal lpFileName As Long) As Long
+Private Declare Function CP_GetFileAttributesExW Lib "kernel32" Alias "GetFileAttributesExW" (ByVal lpFileName As Long, ByVal fInfoLevelId As Long, lpFileInformation As CP_FILEDATA) As Long
+Private Declare Function CP_SetFileAttributesW Lib "kernel32" Alias "SetFileAttributesW" (ByVal lpFileName As Long, ByVal dwFileAttributes As Long) As Long
+Private Declare Function CP_DeleteFileW Lib "kernel32" Alias "DeleteFileW" (ByVal lpFileName As Long) As Long
+Private Declare Function CP_CopyFileExW Lib "kernel32" Alias "CopyFileExW" (ByVal lpExistingFileName As Long, ByVal lpNewFileName As Long, ByVal lpProgressRoutine As Long, ByVal lpData As Long, ByVal pbCancel As Long, ByVal dwCopyFlags As Long) As Long
+Private Declare Function CP_GetDiskFreeSpaceW Lib "kernel32" Alias "GetDiskFreeSpaceW" (ByVal lpRootPathName As Long, lpSectorsPerCluster As Long, lpBytesPerSector As Long, lpNumberOfFreeClusters As Long, lpTotalNumberOfClusters As Long) As Long
+Private Declare Function CP_VirtualAlloc Lib "kernel32" Alias "VirtualAlloc" (ByVal lpAddress As Long, ByVal dwSize As Long, ByVal flAllocationType As Long, ByVal flProtect As Long) As Long
+Private Declare Function CP_VirtualFree Lib "kernel32" Alias "VirtualFree" (ByVal lpAddress As Long, ByVal dwSize As Long, ByVal dwFreeType As Long) As Long
+
+Dim m_Buffer As Long              'BLOCK_SIZE bytes from VirtualAlloc (page-aligned), kept until CopyCleanup
+Dim m_Client As ICopyClient       'the client during CopyFileExW (for its progress callback)
+Dim m_Stopped As Boolean          'the client stopped CopyFileExW
+Dim m_RootName() As String        'sector-size answers per volume root (CanUnbuffer)
+Dim m_RootOK() As Boolean
+Dim m_RootCount As Long
+
+'--- Public ---
+
+'The answers that make sense for a kind of failure, as bits: 2 ^ COPYANSWER_*.
+Public Function CopyAnswersFor(ByVal Kind As Long) As Long
+  Select Case Kind
+    Case COPYERR_READ
+      CopyAnswersFor = (AnswerBit(COPYANSWER_RETRY) Or AnswerBit(COPYANSWER_IGNORE) Or AnswerBit(COPYANSWER_SKIPFILE) Or AnswerBit(COPYANSWER_CANCELJOB))
+    Case COPYERR_TIMESTAMPS, COPYERR_ATTRIBUTES, COPYERR_DELETE
+      CopyAnswersFor = (AnswerBit(COPYANSWER_RETRY) Or AnswerBit(COPYANSWER_IGNORE) Or AnswerBit(COPYANSWER_CANCELJOB))
+    Case COPYERR_TARGETEXISTS
+      CopyAnswersFor = (AnswerBit(COPYANSWER_OVERWRITE) Or AnswerBit(COPYANSWER_SKIPFILE) Or AnswerBit(COPYANSWER_CANCELJOB))
+    Case Else
+      CopyAnswersFor = (AnswerBit(COPYANSWER_RETRY) Or AnswerBit(COPYANSWER_SKIPFILE) Or AnswerBit(COPYANSWER_CANCELJOB))
+  End Select
+End Function
+
+Public Function AnswerBit(ByVal Answer As Long) As Long
+  AnswerBit = CLng(2 ^ Answer)
+End Function
+
+'A path the Unicode API takes beyond 260 characters: C:\x -> \\?\C:\x, \\server\share -> \\?\UNC\server\share.
+'Expects a full path without "." or ".." parts.
+Public Function LongPath(Path As String) As String
+  If Left$(Path, 4) = "\\?\" Then
+    LongPath = Path
+  ElseIf Left$(Path, 2) = "\\" Then
+    LongPath = ("\\?\UNC\" & Mid$(Path, 3))
+  ElseIf Mid$(Path, 2, 1) = ":" Then
+    LongPath = ("\\?\" & Path)
+  Else
+    LongPath = Path
+  End If
+End Function
+
+'Copies Source to Target (full paths), overwriting a target that exists. Returns Result.Status.
+Public Function CopyOneFile(Source As String, Target As String, Client As ICopyClient, ByVal ResetAttributes As Boolean, Result As COPY_RESULT) As Long
+  Dim src As String, dst As String, info As CP_FILEDATA, st As Long, a As Long
+  Result.Status = COPYRESULT_DONE
+  Result.Method = 0
+  Result.Size = 0
+  Result.Copied = 0
+  Result.Lost = 0
+  Result.Errors = 0
+  src = LongPath(Source)
+  dst = LongPath(Target)
+  'The source's attributes, times and size, without opening it.
+  Do
+    If CP_GetFileAttributesExW(StrPtr(src), 0, info) <> 0 Then Exit Do
+    a = Ask(Client, COPYERR_OPENSOURCE, Source, 0, Err.LastDllError, Result)
+    If a <> COPYANSWER_RETRY Then
+      CopyOneFile = EndFile(Result, AnswerStatus(a))
+      Exit Function
+    End If
+  Loop
+  Result.Size = SizeOf(info)
+  PrepareTarget dst
+  st = -1
+  If Result.Size < SMALL_FILE_RAW Then st = CopyWithWindows(src, dst, Client, Result)
+  If st = -1 Then st = CopyOwn(src, dst, Source, Target, Client, Result)
+  If (st = COPYRESULT_DONE) Or (st = COPYRESULT_CUTOFF) Then st = FinishFile(dst, Target, info, Client, ResetAttributes, (st = COPYRESULT_CUTOFF), Result, st)
+  CopyOneFile = EndFile(Result, st)
+End Function
+
+'Frees the copy buffer (when the worker ends).
+Public Sub CopyCleanup()
+  If m_Buffer <> 0 Then Call CP_VirtualFree(m_Buffer, 0, MEM_RELEASE)
+  m_Buffer = 0
+End Sub
+
+'CopyFileExW's progress routine (called on this thread, inside CopyFileExW).
+Public Function CopyFileProgress(ByVal TotalFileSize As Currency, ByVal TotalBytesTransferred As Currency, ByVal StreamSize As Currency, ByVal StreamBytesTransferred As Currency, ByVal StreamNumber As Long, ByVal CallbackReason As Long, ByVal hSourceFile As Long, ByVal hDestinationFile As Long, ByVal lpData As Long) As Long
+  On Error Resume Next
+  If m_Client Is Nothing Then Exit Function
+  If m_Client.CopyProgress(TotalBytesTransferred) = False Then
+    m_Stopped = True
+    CopyFileProgress = PROGRESS_CANCEL
+  End If
+End Function
+
+'--- The two ways of copying ---
+
+'CopyFileExW. Returns a COPYRESULT_*, or -1 if it failed (the own engine then tries the file).
+Private Function CopyWithWindows(src As String, dst As String, Client As ICopyClient, Result As COPY_RESULT) As Long
+  Dim r As Long, e As Long
+  Set m_Client = Client
+  m_Stopped = False
+  r = CP_CopyFileExW(StrPtr(src), StrPtr(dst), AddressOf CopyFileProgress, 0, 0, 0)
+  e = Err.LastDllError
+  Set m_Client = Nothing
+  If r <> 0 Then
+    Result.Method = COPYMETHOD_WINDOWS
+    Result.Copied = Result.Size
+    CopyWithWindows = COPYRESULT_DONE
+  ElseIf m_Stopped Or (e = ERROR_REQUEST_ABORTED) Then
+    Call CP_DeleteFileW(StrPtr(dst))
+    CopyWithWindows = COPYRESULT_STOPPED
+  Else
+    CopyWithWindows = -1
+  End If
+End Function
+
+'The own engine. Source and Target are the paths shown to the client.
+Private Function CopyOwn(src As String, dst As String, Source As String, Target As String, Client As ICopyClient, Result As COPY_RESULT) As Long
+  Dim hs As Long, hd As Long, srcRaw As Boolean, dstRaw As Boolean, e As Long, a As Long, st As Long
+  Dim done As Currency, got As Long, wlen As Long, written As Long, ok As Long, cut As Boolean
+  hs = INVALID_HANDLE_VALUE
+  hd = INVALID_HANDLE_VALUE
+  If m_Buffer = 0 Then m_Buffer = CP_VirtualAlloc(0, BLOCK_SIZE, (MEM_COMMIT Or MEM_RESERVE), PAGE_READWRITE)
+  If m_Buffer = 0 Then
+    a = Ask(Client, COPYERR_READ, Source, 0, ERROR_NOT_ENOUGH_MEMORY, Result)
+    If a = COPYANSWER_CANCELJOB Then CopyOwn = COPYRESULT_CANCELLED Else CopyOwn = COPYRESULT_SKIPPED
+    Exit Function
+  End If
+  srcRaw = CanUnbuffer(Source)
+  dstRaw = CanUnbuffer(Target)
+  Do
+    If srcRaw Then
+      hs = CP_CreateFileW(StrPtr(src), GENERIC_READ, FILE_SHARE_ALL, 0, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, 0)
+    Else
+      hs = CP_CreateFileW(StrPtr(src), GENERIC_READ, FILE_SHARE_ALL, 0, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, 0)
+    End If
+    If hs <> INVALID_HANDLE_VALUE Then Exit Do
+    e = Err.LastDllError
+    If srcRaw And (e = ERROR_INVALID_PARAMETER) Then
+      srcRaw = False            'no unbuffered I/O there: buffered, not a failure of the file
+    Else
+      a = Ask(Client, COPYERR_OPENSOURCE, Source, 0, e, Result)
+      If a <> COPYANSWER_RETRY Then
+        CopyOwn = AnswerStatus(a)
+        Exit Function
+      End If
+    End If
+  Loop
+  Do
+    If dstRaw Then
+      hd = CP_CreateFileW(StrPtr(dst), GENERIC_WRITE, FILE_SHARE_READWRITE, 0, CREATE_ALWAYS, (FILE_ATTRIBUTE_NORMAL Or FILE_FLAG_NO_BUFFERING), 0)
+    Else
+      hd = CP_CreateFileW(StrPtr(dst), GENERIC_WRITE, FILE_SHARE_READWRITE, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0)
+    End If
+    If hd <> INVALID_HANDLE_VALUE Then Exit Do
+    e = Err.LastDllError
+    If dstRaw And (e = ERROR_INVALID_PARAMETER) Then
+      dstRaw = False
+    Else
+      a = Ask(Client, COPYERR_CREATETARGET, Target, 0, e, Result)
+      If a <> COPYANSWER_RETRY Then
+        Call CP_CloseHandle(hs)
+        CopyOwn = AnswerStatus(a)
+        Exit Function
+      End If
+    End If
+  Loop
+  Result.Method = COPYMETHOD_OWN
+  st = COPYRESULT_DONE
+  done = 0
+  Do
+    'Read a block.
+    cut = False
+    Do
+      got = 0
+      ok = 0
+      If SeekTo(hs, done) Then ok = CP_ReadFile(hs, m_Buffer, BLOCK_SIZE, got, 0)
+      If ok <> 0 Then Exit Do
+      a = Ask(Client, COPYERR_READ, Source, done, Err.LastDllError, Result)
+      If a = COPYANSWER_IGNORE Then
+        got = ReadPieces(hs, done, cut)
+        Exit Do
+      ElseIf a <> COPYANSWER_RETRY Then
+        st = AnswerStatus(a)
+        GoTo Abort
+      End If
+    Loop
+    'Write it.
+    If got > 0 Then
+      wlen = got
+      If dstRaw Then wlen = (((got + (ALIGN_SIZE - 1)) \ ALIGN_SIZE) * ALIGN_SIZE)
+      Do
+        written = 0
+        ok = 0
+        If SeekTo(hd, done) Then ok = CP_WriteFile(hd, m_Buffer, wlen, written, 0)
+        If (ok <> 0) And (written = wlen) Then Exit Do
+        If ok <> 0 Then e = 112 Else e = Err.LastDllError     'a short write without an error: disk full
+        a = Ask(Client, COPYERR_WRITE, Target, done, e, Result)
+        If a <> COPYANSWER_RETRY Then
+          st = AnswerStatus(a)
+          GoTo Abort
+        End If
+      Loop
+      done = (done + (CCur(got) / 10000@))
+    End If
+    If cut Then
+      st = COPYRESULT_CUTOFF
+      Exit Do
+    End If
+    If Client.CopyProgress(done) = False Then
+      st = COPYRESULT_STOPPED
+      GoTo Abort
+    End If
+    If got < BLOCK_SIZE Then Exit Do     'the end of the file
+  Loop
+  'An unbuffered target was written in whole sectors: cut it to the exact size.
+  If dstRaw Then
+    If SetSize(hd, dst, done) = False Then
+      Do
+        a = Ask(Client, COPYERR_WRITE, Target, done, Err.LastDllError, Result)
+        If a <> COPYANSWER_RETRY Then
+          st = AnswerStatus(a)
+          GoTo Abort
+        End If
+        If SetSize(hd, dst, done) Then Exit Do
+      Loop
+    End If
+  End If
+  Call CP_CloseHandle(hs)
+  Call CP_CloseHandle(hd)
+  Result.Copied = done
+  If st = COPYRESULT_CUTOFF Then
+    If Result.Size > done Then Result.Lost = (Result.Size - done)
+  End If
+  CopyOwn = st
+  Exit Function
+
+Abort:
+  Call CP_CloseHandle(hs)
+  If hd <> INVALID_HANDLE_VALUE Then Call CP_CloseHandle(hd)
+  Call CP_DeleteFileW(StrPtr(dst))
+  Result.Copied = 0
+  CopyOwn = st
+End Function
+
+'After a block failed and the client answered Ignore (D8): reads the block at Offset again in 4 KB pieces
+'into the buffer, up to the first piece that fails (Cut = True) or the end of the file. Returns the bytes
+'read. If every piece reads, the failure is gone and the copy goes on (Cut = False).
+Private Function ReadPieces(ByVal h As Long, ByVal Offset As Currency, Cut As Boolean) As Long
+  Dim p As Long, g As Long, ok As Long
+  Cut = False
+  For p = 0 To (BLOCK_SIZE - PIECE_SIZE) Step PIECE_SIZE
+    g = 0
+    ok = 0
+    If SeekTo(h, (Offset + (CCur(p) / 10000@))) Then ok = CP_ReadFile(h, (m_Buffer + p), PIECE_SIZE, g, 0)
+    If ok = 0 Then
+      Cut = True
+      ReadPieces = p
+      Exit Function
+    End If
+    If g < PIECE_SIZE Then
+      ReadPieces = (p + g)
+      Exit Function
+    End If
+  Next
+  ReadPieces = BLOCK_SIZE
+End Function
+
+'--- Helpers ---
+
+'Asks the client about a failure and counts it. An answer that does not fit the kind becomes the nearest
+'one that does.
+Private Function Ask(Client As ICopyClient, ByVal Kind As Long, Path As String, ByVal Offset As Currency, ByVal WinError As Long, Result As COPY_RESULT) As Long
+  Result.Errors = (Result.Errors + 1)
+  Ask = CopyAsk(Client, Kind, Path, Offset, WinError)
+End Function
+
+'Asks the client about a failure (also for the job runner's kinds). An answer that does not fit the kind
+'becomes the nearest one that does; an unknown answer is Cancel job.
+Public Function CopyAsk(Client As ICopyClient, ByVal Kind As Long, Path As String, ByVal Offset As Currency, ByVal WinError As Long) As Long
+  Dim a As Long, allowed As Long
+  a = Client.CopyError(Kind, Path, Offset, WinError)
+  allowed = CopyAnswersFor(Kind)
+  If (a < COPYANSWER_RETRY) Or (a > COPYANSWER_OVERWRITE) Then a = COPYANSWER_CANCELJOB
+  If (allowed And AnswerBit(a)) = 0 Then
+    If (a = COPYANSWER_IGNORE) And ((allowed And AnswerBit(COPYANSWER_SKIPFILE)) <> 0) Then
+      a = COPYANSWER_SKIPFILE
+    ElseIf (a = COPYANSWER_SKIPFILE) And ((allowed And AnswerBit(COPYANSWER_IGNORE)) <> 0) Then
+      a = COPYANSWER_IGNORE
+    Else
+      a = COPYANSWER_CANCELJOB
+    End If
+  End If
+  CopyAsk = a
+End Function
+
+Private Function AnswerStatus(ByVal Answer As Long) As Long
+  If Answer = COPYANSWER_CANCELJOB Then AnswerStatus = COPYRESULT_CANCELLED Else AnswerStatus = COPYRESULT_SKIPPED
+End Function
+
+Private Function EndFile(Result As COPY_RESULT, ByVal Status As Long) As Long
+  Result.Status = Status
+  If (Status <> COPYRESULT_DONE) And (Status <> COPYRESULT_CUTOFF) And (Status <> COPYRESULT_CANCELLED) Then Result.Copied = 0
+  EndFile = Status
+End Function
+
+Private Function SeekTo(ByVal h As Long, ByVal Offset As Currency) As Boolean
+  SeekTo = (CP_SetFilePointerEx(h, Offset, 0, FILE_BEGIN) <> 0)
+End Function
+
+'Sets the end of the target. If the unbuffered handle refuses an unaligned end, it is done through a
+'second, buffered handle.
+Private Function SetSize(ByVal h As Long, dst As String, ByVal Size As Currency) As Boolean
+  Dim h2 As Long
+  If SeekTo(h, Size) Then
+    If CP_SetEndOfFile(h) <> 0 Then
+      SetSize = True
+      Exit Function
+    End If
+  End If
+  h2 = CP_CreateFileW(StrPtr(dst), GENERIC_WRITE, FILE_SHARE_ALL, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0)
+  If h2 = INVALID_HANDLE_VALUE Then Exit Function
+  If SeekTo(h2, Size) Then SetSize = (CP_SetEndOfFile(h2) <> 0)
+  Call CP_CloseHandle(h2)
+End Function
+
+Private Function SizeOf(Info As CP_FILEDATA) As Currency
+  Dim l As CP_LONGS, c As CP_CUR
+  l.Low = Info.SizeLow
+  l.High = Info.SizeHigh
+  LSet c = l
+  SizeOf = c.Value
+End Function
+
+'A target that exists and is read-only, hidden or system can't be overwritten: those attributes go first.
+Private Sub PrepareTarget(dst As String)
+  Dim a As Long
+  a = CP_GetFileAttributesW(StrPtr(dst))
+  If a = INVALID_FILE_ATTRIBUTES Then Exit Sub
+  If (a And (FILE_ATTRIBUTE_READONLY Or FILE_ATTRIBUTE_HIDDEN Or FILE_ATTRIBUTE_SYSTEM)) = 0 Then Exit Sub
+  Call CP_SetFileAttributesW(StrPtr(dst), (a And (Not (FILE_ATTRIBUTE_READONLY Or FILE_ATTRIBUTE_HIDDEN Or FILE_ATTRIBUTE_SYSTEM))))
+End Sub
+
+'The source's timestamps and attributes on the finished target. Returns the status (Cancel job ends it).
+Private Function FinishFile(dst As String, Target As String, Info As CP_FILEDATA, Client As ICopyClient, ByVal ResetAttributes As Boolean, ByVal IsCut As Boolean, Result As COPY_RESULT, ByVal Status As Long) As Long
+  Dim h As Long, ok As Long, e As Long, a As Long, at As Long
+  FinishFile = Status
+  Do
+    ok = 0
+    h = CP_CreateFileW(StrPtr(dst), FILE_WRITE_ATTRIBUTES, FILE_SHARE_ALL, 0, OPEN_EXISTING, 0, 0)
+    If h <> INVALID_HANDLE_VALUE Then
+      If IsCut Then
+        ok = CP_SetFileTime(h, Info.Created, Info.Accessed, ByVal 0&)
+      Else
+        ok = CP_SetFileTime(h, Info.Created, Info.Accessed, Info.Written)
+      End If
+      e = Err.LastDllError
+      Call CP_CloseHandle(h)
+    Else
+      e = Err.LastDllError
+    End If
+    If ok <> 0 Then Exit Do
+    a = Ask(Client, COPYERR_TIMESTAMPS, Target, 0, e, Result)
+    If a = COPYANSWER_IGNORE Then Exit Do
+    If a = COPYANSWER_CANCELJOB Then
+      FinishFile = COPYRESULT_CANCELLED
+      Exit Function
+    End If
+  Loop
+  If ResetAttributes Then
+    at = FILE_ATTRIBUTE_NORMAL
+  Else
+    at = (Info.Attributes And (FILE_ATTRIBUTE_READONLY Or FILE_ATTRIBUTE_HIDDEN Or FILE_ATTRIBUTE_SYSTEM Or FILE_ATTRIBUTE_ARCHIVE Or FILE_ATTRIBUTE_NOT_CONTENT_INDEXED))
+    If at = 0 Then at = FILE_ATTRIBUTE_NORMAL
+  End If
+  Do
+    If CP_SetFileAttributesW(StrPtr(dst), at) <> 0 Then Exit Do
+    a = Ask(Client, COPYERR_ATTRIBUTES, Target, 0, Err.LastDllError, Result)
+    If a = COPYANSWER_IGNORE Then Exit Do
+    If a = COPYANSWER_CANCELJOB Then
+      FinishFile = COPYRESULT_CANCELLED
+      Exit Function
+    End If
+  Loop
+End Function
+
+'True if unbuffered I/O works on Path's volume: its sector size divides ALIGN_SIZE. Asked once per volume.
+Private Function CanUnbuffer(Path As String) As Boolean
+  Dim root As String, i As Long, perCluster As Long, bps As Long, fc As Long, tc As Long, ok As Boolean
+  root = VolumeRoot(Path)
+  For i = 0 To (m_RootCount - 1)
+    If StrComp(m_RootName(i), root, vbTextCompare) = 0 Then
+      CanUnbuffer = m_RootOK(i)
+      Exit Function
+    End If
+  Next
+  If Len(root) > 0 Then
+    If CP_GetDiskFreeSpaceW(StrPtr(root), perCluster, bps, fc, tc) <> 0 Then ok = ((bps > 0) And (bps <= ALIGN_SIZE) And ((ALIGN_SIZE Mod bps) = 0))
+  End If
+  ReDim Preserve m_RootName(0 To m_RootCount)
+  ReDim Preserve m_RootOK(0 To m_RootCount)
+  m_RootName(m_RootCount) = root
+  m_RootOK(m_RootCount) = ok
+  m_RootCount = (m_RootCount + 1)
+  CanUnbuffer = ok
+End Function
+
+'C:\x\y -> C:\ ; \\server\share\x -> \\server\share\ (also from \\?\ forms); "" if unknown.
+Private Function VolumeRoot(Path As String) As String
+  Dim p As String, i As Long, j As Long
+  p = Path
+  If Left$(p, 8) = "\\?\UNC\" Then
+    p = ("\\" & Mid$(p, 9))
+  ElseIf Left$(p, 4) = "\\?\" Then
+    p = Mid$(p, 5)
+  End If
+  If Mid$(p, 2, 1) = ":" Then
+    VolumeRoot = (Left$(p, 2) & "\")
+  ElseIf Left$(p, 2) = "\\" Then
+    i = InStr(3, p, "\")
+    If i = 0 Then Exit Function
+    j = InStr((i + 1), p, "\")
+    If j = 0 Then VolumeRoot = (p & "\") Else VolumeRoot = Left$(p, j)
+  End If
+End Function
