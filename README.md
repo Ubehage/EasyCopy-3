@@ -1,4 +1,4 @@
-# EasyCopy3 (0.9.2, working preview)
+# EasyCopy 3 (v3.0.0)
 
 A small, **portable** file copier for Windows. It copies files and folders as
 fast as the disks allow, handles every error on the way, and always lets the copy go on, even when the
@@ -8,9 +8,6 @@ EasyCopy began in the 1990s as **SafeCopy**, made for one job: rescuing data fro
 folder, ignored every error, and when a file could not be read any further, it kept the part it had and moved
 on to the next file. EasyCopy v2 added copy jobs and options. **EasyCopy3** is a rewrite from scratch, with
 the same promise.
-
-> This is a working preview. Everything described here works, but it is still being tested; the final
-> release will be 3.0.0.
 
 ---
 
@@ -115,10 +112,7 @@ errors" off in the copy window makes EasyCopy3 ask about every error again.
 
 ## New in version 3
 
-EasyCopy v2 needed an OCX, a DLL that had to be registered and a second EXE, looked like a plain VB6
-program, and could hang on a bad spot when told to ignore errors. EasyCopy3:
-
-- is **one EXE** with no OCX or DLL, and nothing to install or register;
+- **One EXE** with no OCX or DLL, and nothing to install or register;
 - never hangs on a bad spot, and closes a file at the failing point as SafeCopy did;
 - reads the source safely (read-only and shared) and never creates or locks anything there;
 - handles Unicode file names and long paths;
@@ -128,19 +122,6 @@ program, and could hang on a bad spot when told to ignore errors. EasyCopy3:
 
 ---
 
-## Recent changes
-
-(0.9.2):
-- The error dialog's two check boxes now repeat the answer you click (Ignore, Skip or Overwrite) for all
-  errors of that kind, or for all errors, as promised. Before, they could only ignore.
-
-(0.9.1):
-- Deleting a job is immediate and permanent: it is removed from the saved jobs at once.
-
-(0.9.0):
-- First working preview.
-
----
 
 ## License
 

@@ -109,46 +109,61 @@ Public Sub ParseJob(Text As String)
   Next
 End Sub
 
-'The job as text (for the job file and for the saved jobs).
+'The job as text (for the job file and for the saved jobs). One piece per source, joined at the end: adding
+'each source to one long string copies that string again every time, which made a job of thousands of
+'sources freeze the main window (it compares the jobs' texts four times a second; T4.2).
 Public Function JobText() As String
-  Dim t As String, i As Long
+  Dim t As String, i As Long, p() As String
+  ReDim p(0 To JobSourceCount)
   t = ("Name=" & JobName & vbCrLf)
   If Len(JobResultFile) > 0 Then t = (t & "ResultFile=" & JobResultFile & vbCrLf)
   If JobExitWhenDone Then t = (t & "ExitWhenDone=1" & vbCrLf)
   If JobStartHidden Then t = (t & "StartHidden=1" & vbCrLf)
   If JobLogErrors Then t = (t & "LogErrors=1" & vbCrLf)
   If Len(JobErrorLog) > 0 Then t = (t & "ErrorLog=" & JobErrorLog & vbCrLf)
+  p(0) = t
   For i = 1 To JobSourceCount
     With JobSources(i)
-      t = (t & "Source=" & .Path & vbCrLf & "Target=" & .Target & vbCrLf)
-      t = (t & "Subfolders=" & Flag(.Subfolders) & vbCrLf & "Overwrite=" & Flag(.Overwrite) & vbCrLf & "OnlyNewer=" & Flag(.OnlyNewer) & vbCrLf)
-      t = (t & "ResetAttributes=" & Flag(.ResetAttributes) & vbCrLf & "IgnoreErrors=" & Flag(.IgnoreErrors) & vbCrLf)
-      t = (t & "DeleteSource=" & Flag(.DeleteSource) & vbCrLf & "DeleteAfterErrors=" & Flag(.DeleteAfterErrors) & vbCrLf)
+      p(i) = ("Source=" & .Path & vbCrLf & "Target=" & .Target & vbCrLf & _
+        "Subfolders=" & Flag(.Subfolders) & vbCrLf & "Overwrite=" & Flag(.Overwrite) & vbCrLf & "OnlyNewer=" & Flag(.OnlyNewer) & vbCrLf & _
+        "ResetAttributes=" & Flag(.ResetAttributes) & vbCrLf & "IgnoreErrors=" & Flag(.IgnoreErrors) & vbCrLf & _
+        "DeleteSource=" & Flag(.DeleteSource) & vbCrLf & "DeleteAfterErrors=" & Flag(.DeleteAfterErrors) & vbCrLf)
     End With
   Next
-  JobText = t
+  JobText = Join(p, "")
 End Function
 
 'Splits the saved jobs into one text per job for ParseJob: a line "Name=..." starts the next job. Lines
-'before the first Name= belong to the first job. Returns the number of jobs (Jobs is 1 to that).
+'before the first Name= belong to the first job. Returns the number of jobs (Jobs is 1 to that). Each job's
+'lines are joined once (as JobText: not added one by one to a growing string).
 Public Function SplitJobs(Text As String, Jobs() As String) As Long
-  Dim l() As String, i As Long, n As Long, s As String, pre As String
+  Dim l() As String, i As Long, n As Long, s As String, first() As Long, j As Long, last As Long, part() As String
   ReDim Jobs(0 To 0)
+  ReDim first(0 To 0)
   l = Split(Replace$(Text, vbCr, ""), vbLf)
   For i = 0 To UBound(l)
     s = l(i)
-    If Left$(s, 1) = ChrW$(&HFEFF) Then s = Mid$(s, 2)
+    If Left$(s, 1) = ChrW$(&HFEFF) Then
+      s = Mid$(s, 2)
+      l(i) = s
+    End If
     If LCase$(Left$(LTrim$(s), 5)) = "name=" Then
       n = (n + 1)
-      ReDim Preserve Jobs(0 To n)
-      Jobs(n) = pre
-      pre = ""
+      ReDim Preserve first(0 To n)
+      first(n) = i
     End If
-    If n = 0 Then
-      pre = (pre & s & vbCrLf)
-    Else
-      Jobs(n) = (Jobs(n) & s & vbCrLf)
-    End If
+  Next
+  If n = 0 Then Exit Function
+  first(1) = 0
+  ReDim Jobs(0 To n)
+  For j = 1 To n
+    If j < n Then last = (first(j + 1) - 1) Else last = UBound(l)
+    'One more, empty, piece: every line ends with vbCrLf, the last one too.
+    ReDim part(0 To ((last - first(j)) + 1))
+    For i = first(j) To last
+      part(i - first(j)) = l(i)
+    Next
+    Jobs(j) = Join(part, vbCrLf)
   Next
   SplitJobs = n
 End Function

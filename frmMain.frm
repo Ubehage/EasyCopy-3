@@ -839,13 +839,15 @@ Private Sub LoadDraft()
 End Sub
 
 'All jobs as the saved jobs' text.
+'(One piece per job, joined at the end, as modJob.JobText.)
 Private Function AllJobsText() As String
-  Dim t As String, j As Long
-  t = (JOBS_HEAD & vbCrLf)
+  Dim p() As String, j As Long
+  ReDim p(0 To m_JobCount)
+  p(0) = (JOBS_HEAD & vbCrLf)
   For j = 1 To m_JobCount
-    t = (t & vbCrLf & JobTextOf(j))
+    p(j) = (vbCrLf & JobTextOf(j))
   Next
-  AllJobsText = t
+  AllJobsText = Join(p, "")
 End Function
 
 'Job j as its part of the jobs file (modJob.JobText).
@@ -887,16 +889,17 @@ End Function
 'The jobs file as it is saved now, with job j (0 = none) as it is now: every other job as it was saved
 '(new jobs not, the saved jobs in m_Gone still).
 Private Function SavedFileText(ByVal j As Long) As String
-  Dim t As String, i As Long, s As String
-  t = (JOBS_HEAD & vbCrLf)
+  Dim p() As String, i As Long, s As String
+  ReDim p(0 To (m_JobCount + m_GoneCount))
+  p(0) = (JOBS_HEAD & vbCrLf)
   For i = 1 To m_JobCount
     If i = j Then s = JobTextOf(i) Else s = m_Jobs(i).SavedText
-    If Len(s) > 0 Then t = (t & vbCrLf & s)
+    If Len(s) > 0 Then p(i) = (vbCrLf & s)
   Next
   For i = 1 To m_GoneCount
-    t = (t & vbCrLf & m_Gone(i))
+    p(m_JobCount + i) = (vbCrLf & m_Gone(i))
   Next
-  SavedFileText = t
+  SavedFileText = Join(p, "")
 End Function
 
 'The row's Save button (owner, 2026-12-07): saves only job j. The file gets job j as it is now and every
@@ -1696,25 +1699,57 @@ Private Sub ShowSources()
   UpdateJobControls
 End Sub
 
-'m_Order: the rows in the order of the sort column (insertion sort: a job has few sources).
+'m_Order: the rows in the order of the sort column. A merge sort, stable (equal rows keep their order, as
+'with the insertion sort before it): a job may have thousands of sources, and the list is sorted every time
+'it is shown (T4.2: the insertion sort took 2.5 s for 3,000 rows in reverse order).
 Private Sub SortSources()
-  Dim n As Long, i As Long, j As Long, v As Long
+  Dim n As Long, i As Long, w As Long, lo As Long, md As Long, hi As Long, a As Long, b As Long, k As Long, tmp() As Long
   If m_Selected > 0 Then n = m_Jobs(m_Selected).SourceCount
   ReDim m_Order(0 To n)
   For i = 0 To (n - 1)
     m_Order(i) = (i + 1)
   Next
-  If m_SortCol < 0 Then Exit Sub
-  For i = 1 To (n - 1)
-    v = m_Order(i)
-    j = (i - 1)
-    Do While j >= 0
-      If CompareSources(m_Order(j), v) <= 0 Then Exit Do
-      m_Order(j + 1) = m_Order(j)
-      j = (j - 1)
+  If (m_SortCol < 0) Or (n < 2) Then Exit Sub
+  ReDim tmp(0 To (n - 1))
+  w = 1
+  Do While w < n
+    lo = 0
+    Do While lo < n
+      md = (lo + w)
+      If md > n Then md = n
+      hi = (lo + (2 * w))
+      If hi > n Then hi = n
+      a = lo
+      b = md
+      k = lo
+      Do While (a < md) And (b < hi)
+        'The right-hand row goes first only when it is smaller: so the sort stays stable.
+        If CompareSources(m_Order(b), m_Order(a)) < 0 Then
+          tmp(k) = m_Order(b)
+          b = (b + 1)
+        Else
+          tmp(k) = m_Order(a)
+          a = (a + 1)
+        End If
+        k = (k + 1)
+      Loop
+      Do While a < md
+        tmp(k) = m_Order(a)
+        a = (a + 1)
+        k = (k + 1)
+      Loop
+      Do While b < hi
+        tmp(k) = m_Order(b)
+        b = (b + 1)
+        k = (k + 1)
+      Loop
+      lo = hi
     Loop
-    m_Order(j + 1) = v
-  Next
+    For i = 0 To (n - 1)
+      m_Order(i) = tmp(i)
+    Next
+    w = (w * 2)
+  Loop
 End Sub
 
 Private Function CompareSources(ByVal A As Long, ByVal B As Long) As Long

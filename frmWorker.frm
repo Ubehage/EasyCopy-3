@@ -212,10 +212,13 @@ Private Declare Function WK_GetTickCount Lib "kernel32" Alias "GetTickCount" () 
 Private Declare Function WK_ShellExecuteW Lib "shell32" Alias "ShellExecuteW" (ByVal hWnd As Long, ByVal lpOperation As Long, ByVal lpFile As Long, ByVal lpParameters As Long, ByVal lpDirectory As Long, ByVal nShowCmd As Long) As Long
 Private Declare Function WK_LoadImage Lib "user32" Alias "LoadImageW" (ByVal hInst As Long, ByVal lpsz As Long, ByVal uType As Long, ByVal cxDesired As Long, ByVal cyDesired As Long, ByVal fuLoad As Long) As Long
 Private Declare Function WK_SendMessage Lib "user32" Alias "SendMessageW" (ByVal hWnd As Long, ByVal wMsg As Long, ByVal wParam As Long, ByVal lParam As Long) As Long
+Private Declare Function WK_ShowWindow Lib "user32" Alias "ShowWindow" (ByVal hWnd As Long, ByVal nCmdShow As Long) As Long
 
 Private Const WM_SETICON As Long = &H80
 Private Const IMAGE_ICON As Long = 1
+Private Const SW_HIDE As Long = 0
 Private Const SW_SHOWNORMAL As Long = 1
+Private Const SW_SHOW As Long = 5
 Private Const SPEED_SAMPLES As Long = 10        'one every SPEED_STEP_MS: the speed of the last 5 s
 Private Const SPEED_STEP_MS As Long = 500
 Private Const SHUTDOWN_SECONDS As Long = 10   'owner, 2026-12-07: 10 s, shown in frmCountdown
@@ -235,6 +238,8 @@ Dim m_Released As Boolean    'the slot is given back
 Dim m_Prog As SHAREDPROGRESS
 Dim m_EndText As String      'how the job ended, "" while it runs
 Dim m_Asking As String       'the failure the job waits for an answer to, "" = none
+Dim m_hDialog As Long        'the error dialog's window while it is open (modal), 0 = none
+Dim m_DialogHid As Boolean   'the main window hid this window while the error dialog was open
 Dim m_SpT(0 To (SPEED_SAMPLES - 1)) As Long    'the speed's samples: tick and bytes done
 Dim m_SpB(0 To (SPEED_SAMPLES - 1)) As Double
 Dim m_SpN As Long            'samples taken (up to SPEED_SAMPLES)
@@ -376,11 +381,31 @@ Private Sub Layout()
   chkOnTop.Move (pX * 10), (pY * 86)
 End Sub
 
+'Shown and hidden by the main window (D11). While the error dialog is open (modal) VB can't show or hide
+'this form (run-time errors 401 and 402, which would end the job), so then both windows are shown or hidden
+'through Windows, and VB's own state follows when the dialog has closed (AskUser).
 Private Sub ShowWorker()
+  If m_hDialog <> 0 Then
+    Call WK_ShowWindow(Me.hWnd, SW_SHOW)
+    Call WK_ShowWindow(m_hDialog, SW_SHOW)
+    m_DialogHid = False
+    Call SetForegroundWindow(m_hDialog)
+    Exit Sub
+  End If
   If Me.WindowState = vbMinimized Then Me.WindowState = vbNormal
   Me.Show
   WindowOnTop Me.hWnd, (chkOnTop.Value = vbChecked)
   Call SetForegroundWindow(Me.hWnd)
+End Sub
+
+Private Sub HideWorker()
+  If m_hDialog <> 0 Then
+    Call WK_ShowWindow(m_hDialog, SW_HIDE)
+    Call WK_ShowWindow(Me.hWnd, SW_HIDE)
+    m_DialogHid = True
+    Exit Sub
+  End If
+  Me.Hide
 End Sub
 
 Private Sub SetState(ByVal NewState As Long)
@@ -395,7 +420,7 @@ Private Sub tmrTick_Timer()
     Case MEMMSG_SHOW
       ShowWorker
     Case MEMMSG_HIDE
-      If (m_MainGone = False) And (m_Shutdown = 0) Then Me.Hide
+      If (m_MainGone = False) And (m_Shutdown = 0) Then HideWorker
     Case MEMMSG_STOP
       If m_Running Then RunStop = True
     Case MEMMSG_ACK
@@ -928,9 +953,16 @@ Friend Function AskUser(ByVal Kind As Long, Path As String, ByVal Offset As Curr
   Else
     Load frmError
     frmError.Setup Kind, Path, Offset, RunCurrentSize, WinError, Allowed
+    m_hDialog = frmError.hWnd
     frmError.Show vbModal, Me
+    m_hDialog = 0
     a = frmError.Answer
     Unload frmError
+    If m_DialogHid Then
+      'Hidden through Windows while the dialog was open: VB's own state follows now.
+      m_DialogHid = False
+      Me.Hide
+    End If
   End If
   m_Prog.Flags = 0
   m_Asking = ""
