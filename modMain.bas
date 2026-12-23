@@ -84,6 +84,7 @@ Sub Main()
         Next
     End Select
   End If
+  Call LoadLibrary("comctl32.dll")    'kept loaded, never freed: VB6.md, "Common controls"
   Call InitCommonControls
   Load frmMain
   frmMain.SetForm

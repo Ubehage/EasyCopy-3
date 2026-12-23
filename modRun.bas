@@ -291,7 +291,11 @@ Private Sub CopyFile(src As String, dst As String, Entry As RN_ENTRY)
     Case COPYRESULT_CUTOFF
       RunFilesCopied = (RunFilesCopied + 1)
       RunFilesCutOff = (RunFilesCutOff + 1)
-      WriteLog ("Cut off at " & Bytes(r.Copied) & " of " & Bytes(r.Size) & " bytes (" & Bytes(r.Lost) & " lost): " & src)
+      If r.KeptOld Then
+        WriteLog ("Cut off at " & Bytes(r.Copied) & " of " & Bytes(r.Size) & " bytes (" & Bytes(r.Lost) & " lost), not kept: the existing target holds as much or more and stays as it was: " & src)
+      Else
+        WriteLog ("Cut off at " & Bytes(r.Copied) & " of " & Bytes(r.Size) & " bytes (" & Bytes(r.Lost) & " lost): " & src)
+      End If
       If m_Src.DeleteSource And m_Src.DeleteAfterErrors Then DeleteSourceFile src
     Case COPYRESULT_SKIPPED
       RunFilesSkipped = (RunFilesSkipped + 1)

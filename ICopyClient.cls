@@ -25,6 +25,7 @@ Public Function CopyError(ByVal Kind As Long, Path As String, ByVal Offset As Cu
 End Function
 
 'Progress of the current file: Done bytes of it are copied. Return False to stop the copy (Stop): the file
-'is then removed from the target and CopyOneFile returns COPYRESULT_STOPPED.
+'is then removed from the target (an older target that was there stays as it was) and CopyOneFile returns
+'COPYRESULT_STOPPED.
 Public Function CopyProgress(ByVal Done As Currency) As Boolean
 End Function

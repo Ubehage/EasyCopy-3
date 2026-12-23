@@ -34,6 +34,7 @@ Public Sub RunWorker(Args() As String)
       Call WriteSharedField(WorkerSlot, SHAREDFIELD_JOBID, WorkerJobID)
     End If
   End If
+  Call LoadLibrary("comctl32.dll")    'kept loaded, never freed: VB6.md, "Common controls"
   Call InitCommonControls
   Load frmWorker
   frmWorker.StartJob

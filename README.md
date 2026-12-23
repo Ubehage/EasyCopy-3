@@ -1,4 +1,4 @@
-# EasyCopy 3 (v3.0.0)
+# EasyCopy 3 (v3.0.1)
 
 A small, **portable** file copier for Windows. It copies files and folders as
 fast as the disks allow, handles every error on the way, and always lets the copy go on, even when the
@@ -119,6 +119,17 @@ errors" off in the copy window makes EasyCopy3 ask about every error again.
 - copies the files' timestamps, and runs every job in its own window, side by side when the disks allow;
 - has a dark, modern look with its own controls;
 - saves its jobs as plain text instead of a scrambled file.
+
+---
+
+## Recent changes
+
+(3.0.1):
+- A file that is already in the target is replaced only when its new copy is complete. Until then the old
+  file stays as it was, also when the copy is skipped, cancelled or stopped. A copy cut off at a bad spot
+  replaces it only if it holds more than the old file.
+- Retry now works after a USB disk was unplugged and plugged in again.
+- EasyCopy3 keeps the Windows common controls loaded until it ends, so it can't crash while closing.
 
 ---
 

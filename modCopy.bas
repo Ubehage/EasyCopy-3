@@ -20,6 +20,9 @@ Option Explicit
 '    written (not the source's), so it never looks complete.
 '  - When the data is done: the source's timestamps (created, accessed, written) and attributes (read-only,
 '    hidden, system, archive, not indexed), or plain attributes with ResetAttributes (as v2).
+'  - An existing target is never emptied before the copy has succeeded (T5.1): the copy goes to a temporary
+'    file beside it, which takes its place only when the copy is done (CopyOneFile, ReplaceTarget).
+'  - Retry works after a drive was unplugged and plugged in again (T5.2): the file is opened again (CopyOwn).
 '
 'Sizes and offsets are "raw" Currency: the Currency's 64-bit integer is the number of bytes (value =
 'bytes / 10000), so it can be passed to the API as a LARGE_INTEGER as it is.
@@ -58,12 +61,15 @@ Public Type COPY_RESULT
   Copied As Currency   'bytes in the target (raw)
   Lost As Currency     'bytes of a cut file not copied (raw)
   Errors As Long       'failures reported to the client for this file
+  KeptOld As Boolean   'cut off, and the existing target held as many bytes or more: it was kept (T5.1)
 End Type
 
 Private Const BLOCK_SIZE As Long = 4194304     '4 MB
 Private Const PIECE_SIZE As Long = 4096        'reads after a failed block (D8)
 Private Const ALIGN_SIZE As Long = 4096        'unbuffered I/O: offsets and lengths are multiples of this
 Private Const SMALL_FILE_RAW As Currency = 104.8576@   '1 MB
+Private Const SPARE_RAW As Currency = 104.8576@        'free space kept beyond a temporary file (T5.1): 1 MB
+Private Const TEMP_EXT As String = ".EasyCopy3.tmp"    'the temporary file beside an existing target (T5.1)
 
 Private Const GENERIC_READ As Long = &H80000000
 Private Const GENERIC_WRITE As Long = &H40000000
@@ -80,6 +86,7 @@ Private Const FILE_BEGIN As Long = 0
 Private Const FILE_ATTRIBUTE_READONLY As Long = &H1
 Private Const FILE_ATTRIBUTE_HIDDEN As Long = &H2
 Private Const FILE_ATTRIBUTE_SYSTEM As Long = &H4
+Private Const FILE_ATTRIBUTE_DIRECTORY As Long = &H10
 Private Const FILE_ATTRIBUTE_ARCHIVE As Long = &H20
 Private Const FILE_ATTRIBUTE_NORMAL As Long = &H80
 Private Const FILE_ATTRIBUTE_NOT_CONTENT_INDEXED As Long = &H2000
@@ -88,6 +95,10 @@ Private Const MEM_RESERVE As Long = &H2000
 Private Const MEM_RELEASE As Long = &H8000&
 Private Const PAGE_READWRITE As Long = &H4
 Private Const PROGRESS_CANCEL As Long = 1
+Private Const MOVEFILE_REPLACE_EXISTING As Long = &H1
+Private Const DACL_SECURITY_INFORMATION As Long = &H4
+Private Const DELETE_ACCESS As Long = &H10000
+Private Const ERROR_ACCESS_DENIED As Long = 5
 Private Const ERROR_INVALID_PARAMETER As Long = 87
 Private Const ERROR_NOT_ENOUGH_MEMORY As Long = 8
 Private Const ERROR_REQUEST_ABORTED As Long = 1235
@@ -130,6 +141,11 @@ Private Declare Function CP_CopyFileExW Lib "kernel32" Alias "CopyFileExW" (ByVa
 Private Declare Function CP_GetDiskFreeSpaceW Lib "kernel32" Alias "GetDiskFreeSpaceW" (ByVal lpRootPathName As Long, lpSectorsPerCluster As Long, lpBytesPerSector As Long, lpNumberOfFreeClusters As Long, lpTotalNumberOfClusters As Long) As Long
 Private Declare Function CP_VirtualAlloc Lib "kernel32" Alias "VirtualAlloc" (ByVal lpAddress As Long, ByVal dwSize As Long, ByVal flAllocationType As Long, ByVal flProtect As Long) As Long
 Private Declare Function CP_VirtualFree Lib "kernel32" Alias "VirtualFree" (ByVal lpAddress As Long, ByVal dwSize As Long, ByVal dwFreeType As Long) As Long
+Private Declare Function CP_MoveFileExW Lib "kernel32" Alias "MoveFileExW" (ByVal lpExistingFileName As Long, ByVal lpNewFileName As Long, ByVal dwFlags As Long) As Long
+Private Declare Function CP_GetDiskFreeSpaceExW Lib "kernel32" Alias "GetDiskFreeSpaceExW" (ByVal lpDirectoryName As Long, lpFreeBytesAvailable As Currency, lpTotalNumberOfBytes As Currency, lpTotalNumberOfFreeBytes As Currency) As Long
+Private Declare Function CP_GetFileSizeEx Lib "kernel32" Alias "GetFileSizeEx" (ByVal hFile As Long, lpFileSize As Currency) As Long
+Private Declare Function CP_GetFileSecurityW Lib "advapi32" Alias "GetFileSecurityW" (ByVal lpFileName As Long, ByVal RequestedInformation As Long, pSecurityDescriptor As Any, ByVal nLength As Long, lpnLengthNeeded As Long) As Long
+Private Declare Function CP_SetFileSecurityW Lib "advapi32" Alias "SetFileSecurityW" (ByVal lpFileName As Long, ByVal SecurityInformation As Long, pSecurityDescriptor As Any) As Long
 
 Dim m_Buffer As Long              'BLOCK_SIZE bytes from VirtualAlloc (page-aligned), kept until CopyCleanup
 Dim m_Client As ICopyClient       'the client during CopyFileExW (for its progress callback)
@@ -173,14 +189,21 @@ Public Function LongPath(Path As String) As String
 End Function
 
 'Copies Source to Target (full paths), overwriting a target that exists. Returns Result.Status.
+'An existing target is replaced only when the copy is done (T5.1): the copy is written to a temporary file
+'beside it (TempName), which then takes its place (ReplaceTarget). Until then the old target stays as it
+'was, also after Skip file, Cancel job, Stop or a crash. A copy cut off by a read error (D8) replaces it
+'only if it holds more bytes than the old target, else the old target is kept (Result.KeptOld). If the
+'drive has no room for the temporary file beside the old target, the target is overwritten in place as
+'before T5.1. A new target is written directly (there is nothing to protect).
 Public Function CopyOneFile(Source As String, Target As String, Client As ICopyClient, ByVal ResetAttributes As Boolean, Result As COPY_RESULT) As Long
-  Dim src As String, dst As String, info As CP_FILEDATA, st As Long, a As Long
+  Dim src As String, dst As String, tmp As String, info As CP_FILEDATA, old As CP_FILEDATA, st As Long, a As Long
   Result.Status = COPYRESULT_DONE
   Result.Method = 0
   Result.Size = 0
   Result.Copied = 0
   Result.Lost = 0
   Result.Errors = 0
+  Result.KeptOld = False
   src = LongPath(Source)
   dst = LongPath(Target)
   'The source's attributes, times and size, without opening it.
@@ -193,11 +216,24 @@ Public Function CopyOneFile(Source As String, Target As String, Client As ICopyC
     End If
   Loop
   Result.Size = SizeOf(info)
-  PrepareTarget dst
+  tmp = dst
+  If CP_GetFileAttributesExW(StrPtr(dst), 0, old) <> 0 Then
+    If (old.Attributes And FILE_ATTRIBUTE_DIRECTORY) = 0 Then
+      If RoomFor(dst, Result.Size) Then tmp = TempName(dst)
+    End If
+  End If
+  If tmp = dst Then
+    PrepareTarget dst
+  Else
+    ClearFile tmp      'left by a copy that never ended (the worker was killed)
+  End If
   st = -1
-  If Result.Size < SMALL_FILE_RAW Then st = CopyWithWindows(src, dst, Client, Result)
-  If st = -1 Then st = CopyOwn(src, dst, Source, Target, Client, Result)
-  If (st = COPYRESULT_DONE) Or (st = COPYRESULT_CUTOFF) Then st = FinishFile(dst, Target, info, Client, ResetAttributes, (st = COPYRESULT_CUTOFF), Result, st)
+  If Result.Size < SMALL_FILE_RAW Then st = CopyWithWindows(src, tmp, Client, Result)
+  If st = -1 Then st = CopyOwn(src, tmp, Source, Target, Client, Result)
+  If tmp <> dst Then
+    If (st = COPYRESULT_DONE) Or (st = COPYRESULT_CUTOFF) Then st = ReplaceTarget(tmp, dst, Target, info, old, Client, (st = COPYRESULT_CUTOFF), Result, st)
+  End If
+  If ((st = COPYRESULT_DONE) Or (st = COPYRESULT_CUTOFF)) And (Result.KeptOld = False) Then st = FinishFile(dst, Target, info, Client, ResetAttributes, (st = COPYRESULT_CUTOFF), Result, st)
   CopyOneFile = EndFile(Result, st)
 End Function
 
@@ -239,10 +275,16 @@ Private Function CopyWithWindows(src As String, dst As String, Client As ICopyCl
   End If
 End Function
 
-'The own engine. Source and Target are the paths shown to the client.
+'The own engine. Source and Target are the paths shown to the client; dst is the file written (the target,
+'or the temporary file of CopyOneFile).
+'Retry after a read or write error works also when the drive was unplugged and plugged in again (T5.2): the
+'old handle can't be used any more then. The source is opened again (as before: read-only, shared, nothing
+'created) and read on from where it stopped. A write handle that no longer works is replaced by a new
+'target file, written again from the start: what went through the old handle may never have reached the
+'disk. That file is always one of this copy (new, temporary, or an old target already overwritten in place).
 Private Function CopyOwn(src As String, dst As String, Source As String, Target As String, Client As ICopyClient, Result As COPY_RESULT) As Long
   Dim hs As Long, hd As Long, srcRaw As Boolean, dstRaw As Boolean, e As Long, a As Long, st As Long
-  Dim done As Currency, got As Long, wlen As Long, written As Long, ok As Long, cut As Boolean
+  Dim done As Currency, got As Long, wlen As Long, written As Long, ok As Long, cut As Boolean, again As Boolean
   hs = INVALID_HANDLE_VALUE
   hd = INVALID_HANDLE_VALUE
   If m_Buffer = 0 Then m_Buffer = CP_VirtualAlloc(0, BLOCK_SIZE, (MEM_COMMIT Or MEM_RESERVE), PAGE_READWRITE)
@@ -254,40 +296,22 @@ Private Function CopyOwn(src As String, dst As String, Source As String, Target 
   srcRaw = CanUnbuffer(Source)
   dstRaw = CanUnbuffer(Target)
   Do
-    If srcRaw Then
-      hs = CP_CreateFileW(StrPtr(src), GENERIC_READ, FILE_SHARE_ALL, 0, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, 0)
-    Else
-      hs = CP_CreateFileW(StrPtr(src), GENERIC_READ, FILE_SHARE_ALL, 0, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, 0)
-    End If
+    hs = OpenSource(src, srcRaw)
     If hs <> INVALID_HANDLE_VALUE Then Exit Do
-    e = Err.LastDllError
-    If srcRaw And (e = ERROR_INVALID_PARAMETER) Then
-      srcRaw = False            'no unbuffered I/O there: buffered, not a failure of the file
-    Else
-      a = Ask(Client, COPYERR_OPENSOURCE, Source, 0, e, Result)
-      If a <> COPYANSWER_RETRY Then
-        CopyOwn = AnswerStatus(a)
-        Exit Function
-      End If
+    a = Ask(Client, COPYERR_OPENSOURCE, Source, 0, Err.LastDllError, Result)
+    If a <> COPYANSWER_RETRY Then
+      CopyOwn = AnswerStatus(a)
+      Exit Function
     End If
   Loop
   Do
-    If dstRaw Then
-      hd = CP_CreateFileW(StrPtr(dst), GENERIC_WRITE, FILE_SHARE_READWRITE, 0, CREATE_ALWAYS, (FILE_ATTRIBUTE_NORMAL Or FILE_FLAG_NO_BUFFERING), 0)
-    Else
-      hd = CP_CreateFileW(StrPtr(dst), GENERIC_WRITE, FILE_SHARE_READWRITE, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0)
-    End If
+    hd = OpenTarget(dst, dstRaw)
     If hd <> INVALID_HANDLE_VALUE Then Exit Do
-    e = Err.LastDllError
-    If dstRaw And (e = ERROR_INVALID_PARAMETER) Then
-      dstRaw = False
-    Else
-      a = Ask(Client, COPYERR_CREATETARGET, Target, 0, e, Result)
-      If a <> COPYANSWER_RETRY Then
-        Call CP_CloseHandle(hs)
-        CopyOwn = AnswerStatus(a)
-        Exit Function
-      End If
+    a = Ask(Client, COPYERR_CREATETARGET, Target, 0, Err.LastDllError, Result)
+    If a <> COPYANSWER_RETRY Then
+      Call CP_CloseHandle(hs)
+      CopyOwn = AnswerStatus(a)
+      Exit Function
     End If
   Loop
   Result.Method = COPYMETHOD_OWN
@@ -299,44 +323,74 @@ Private Function CopyOwn(src As String, dst As String, Source As String, Target 
     Do
       got = 0
       ok = 0
-      If SeekTo(hs, done) Then ok = CP_ReadFile(hs, m_Buffer, BLOCK_SIZE, got, 0)
-      If ok <> 0 Then Exit Do
-      a = Ask(Client, COPYERR_READ, Source, done, Err.LastDllError, Result)
+      If hs <> INVALID_HANDLE_VALUE Then
+        If SeekTo(hs, done) Then ok = CP_ReadFile(hs, m_Buffer, BLOCK_SIZE, got, 0)
+        If ok <> 0 Then Exit Do
+        e = Err.LastDllError
+      End If
+      a = Ask(Client, COPYERR_READ, Source, done, e, Result)
       If a = COPYANSWER_IGNORE Then
-        got = ReadPieces(hs, done, cut)
+        If hs <> INVALID_HANDLE_VALUE Then
+          got = ReadPieces(hs, done, cut)
+        Else
+          cut = True
+        End If
         Exit Do
       ElseIf a <> COPYANSWER_RETRY Then
         st = AnswerStatus(a)
         GoTo Abort
       End If
+      'Retry: the source again, through a new handle (T5.2). If it can't be opened (the drive is not back
+      'yet), that error is the next one asked about.
+      If hs <> INVALID_HANDLE_VALUE Then Call CP_CloseHandle(hs)
+      hs = OpenSource(src, srcRaw)
+      e = Err.LastDllError
     Loop
     'Write it.
+    again = False
     If got > 0 Then
       wlen = got
       If dstRaw Then wlen = (((got + (ALIGN_SIZE - 1)) \ ALIGN_SIZE) * ALIGN_SIZE)
       Do
         written = 0
         ok = 0
-        If SeekTo(hd, done) Then ok = CP_WriteFile(hd, m_Buffer, wlen, written, 0)
-        If (ok <> 0) And (written = wlen) Then Exit Do
-        If ok <> 0 Then e = 112 Else e = Err.LastDllError     'a short write without an error: disk full
+        If hd <> INVALID_HANDLE_VALUE Then
+          If SeekTo(hd, done) Then ok = CP_WriteFile(hd, m_Buffer, wlen, written, 0)
+          If (ok <> 0) And (written = wlen) Then Exit Do
+          If ok <> 0 Then e = 112 Else e = Err.LastDllError     'a short write without an error: disk full
+        End If
         a = Ask(Client, COPYERR_WRITE, Target, done, e, Result)
         If a <> COPYANSWER_RETRY Then
           st = AnswerStatus(a)
           GoTo Abort
         End If
+        'Retry: on the same handle while it works (a full disk that has room now); else a new target file,
+        'written from the start (T5.2).
+        If HandleWorks(hd) = False Then
+          If hd <> INVALID_HANDLE_VALUE Then Call CP_CloseHandle(hd)
+          hd = OpenTarget(dst, dstRaw)
+          e = Err.LastDllError
+          If hd <> INVALID_HANDLE_VALUE Then
+            again = True
+            Exit Do
+          End If
+        End If
       Loop
-      done = (done + (CCur(got) / 10000@))
+      If again = False Then done = (done + (CCur(got) / 10000@))
     End If
-    If cut Then
-      st = COPYRESULT_CUTOFF
-      Exit Do
+    If again Then
+      done = 0
+    Else
+      If cut Then
+        st = COPYRESULT_CUTOFF
+        Exit Do
+      End If
+      If Client.CopyProgress(done) = False Then
+        st = COPYRESULT_STOPPED
+        GoTo Abort
+      End If
+      If got < BLOCK_SIZE Then Exit Do     'the end of the file
     End If
-    If Client.CopyProgress(done) = False Then
-      st = COPYRESULT_STOPPED
-      GoTo Abort
-    End If
-    If got < BLOCK_SIZE Then Exit Do     'the end of the file
   Loop
   'An unbuffered target was written in whole sectors: cut it to the exact size.
   If dstRaw Then
@@ -351,7 +405,7 @@ Private Function CopyOwn(src As String, dst As String, Source As String, Target 
       Loop
     End If
   End If
-  Call CP_CloseHandle(hs)
+  If hs <> INVALID_HANDLE_VALUE Then Call CP_CloseHandle(hs)
   Call CP_CloseHandle(hd)
   Result.Copied = done
   If st = COPYRESULT_CUTOFF Then
@@ -361,7 +415,7 @@ Private Function CopyOwn(src As String, dst As String, Source As String, Target 
   Exit Function
 
 Abort:
-  Call CP_CloseHandle(hs)
+  If hs <> INVALID_HANDLE_VALUE Then Call CP_CloseHandle(hs)
   If hd <> INVALID_HANDLE_VALUE Then Call CP_CloseHandle(hd)
   Call CP_DeleteFileW(StrPtr(dst))
   Result.Copied = 0
@@ -465,6 +519,147 @@ Private Sub PrepareTarget(dst As String)
   If (a And (FILE_ATTRIBUTE_READONLY Or FILE_ATTRIBUTE_HIDDEN Or FILE_ATTRIBUTE_SYSTEM)) = 0 Then Exit Sub
   Call CP_SetFileAttributesW(StrPtr(dst), (a And (Not (FILE_ATTRIBUTE_READONLY Or FILE_ATTRIBUTE_HIDDEN Or FILE_ATTRIBUTE_SYSTEM))))
 End Sub
+
+'--- The temporary file beside an existing target (T5.1) ---
+
+'The temporary file for an existing target: "<name>.EasyCopy3.tmp" in its folder, or "EasyCopy3.tmp" there
+'when that name would be longer than a file name may be (255 characters).
+Private Function TempName(dst As String) As String
+  Dim i As Long
+  i = InStrRev(dst, "\")
+  If ((Len(dst) - i) + Len(TEMP_EXT)) <= 255 Then
+    TempName = (dst & TEMP_EXT)
+  Else
+    TempName = (Left$(dst, i) & "EasyCopy3" & TEMP_EXT)
+  End If
+End Function
+
+'True if the target's drive has room for Size bytes beside the old target (1 MB to spare), or if that can't
+'be told. Else the target is overwritten in place, as before T5.1.
+Private Function RoomFor(dst As String, ByVal Size As Currency) As Boolean
+  Dim avail As Currency, total As Currency, allFree As Currency
+  RoomFor = True
+  If CP_GetDiskFreeSpaceExW(StrPtr(Left$(dst, InStrRev(dst, "\"))), avail, total, allFree) <> 0 Then RoomFor = (avail >= (Size + SPARE_RAW))
+End Function
+
+'Removes a file of this copy (also when read-only); nothing happens if there is none.
+Private Sub ClearFile(Path As String)
+  Call CP_SetFileAttributesW(StrPtr(Path), FILE_ATTRIBUTE_NORMAL)
+  Call CP_DeleteFileW(StrPtr(Path))
+End Sub
+
+'Puts the finished temporary file in the old target's place with a rename over it (MoveFileExW). The old
+'target's DACL (who may do what with it) is put on the file afterwards, so it keeps what a file overwritten in
+'place kept before T5.1; its extra streams go, as they did then. FinishFile then sets the source's times and
+'attributes as before. (ReplaceFileW kept the same, but took about 10 ms a file: 15 times slower for small
+'files.) A cut-off copy (IsCut) that holds no more bytes than the old target is dropped instead and the old
+'target stays as it was (Result.KeptOld). A failure is asked about as "the target can't be created" (Retry,
+'Skip file, Cancel job); with Skip file or Cancel job the old target stays.
+Private Function ReplaceTarget(tmp As String, dst As String, Target As String, Info As CP_FILEDATA, Old As CP_FILEDATA, Client As ICopyClient, ByVal IsCut As Boolean, Result As COPY_RESULT, ByVal Status As Long) As Long
+  Dim ok As Long, e As Long, a As Long, at As Long, special As Long, dacl() As Byte, hasDacl As Boolean
+  ReplaceTarget = Status
+  If IsCut Then
+    If Result.Copied <= SizeOf(Old) Then
+      ClearFile tmp
+      Result.KeptOld = True
+      Exit Function
+    End If
+  End If
+  special = (FILE_ATTRIBUTE_READONLY Or FILE_ATTRIBUTE_HIDDEN Or FILE_ATTRIBUTE_SYSTEM)
+  'CopyFileExW gives the temporary file the source's attributes; FinishFile sets them again afterwards.
+  If (Info.Attributes And special) <> 0 Then Call CP_SetFileAttributesW(StrPtr(tmp), FILE_ATTRIBUTE_NORMAL)
+  hasDacl = ReadDacl(dst, dacl)
+  Do
+    at = CP_GetFileAttributesW(StrPtr(dst))
+    'A read-only, hidden or system file can't be renamed over: those attributes go first (as PrepareTarget).
+    If at <> INVALID_FILE_ATTRIBUTES Then
+      If (at And special) <> 0 Then Call CP_SetFileAttributesW(StrPtr(dst), (at And (Not special)))
+    End If
+    ok = CP_MoveFileExW(StrPtr(tmp), StrPtr(dst), MOVEFILE_REPLACE_EXISTING)
+    e = Err.LastDllError
+    If ok <> 0 Then Exit Do
+    If e = ERROR_ACCESS_DENIED Then e = WhyNoRename(dst, e)
+    If at <> INVALID_FILE_ATTRIBUTES Then
+      If (at And special) <> 0 Then Call CP_SetFileAttributesW(StrPtr(dst), at)
+    End If
+    a = Ask(Client, COPYERR_CREATETARGET, Target, 0, e, Result)
+    If a <> COPYANSWER_RETRY Then
+      'The old target stays. If it is gone, the copy keeps its temporary name rather than being lost too.
+      If CP_GetFileAttributesW(StrPtr(dst)) <> INVALID_FILE_ATTRIBUTES Then ClearFile tmp
+      Result.Copied = 0
+      ReplaceTarget = AnswerStatus(a)
+      Exit Function
+    End If
+  Loop
+  If hasDacl Then Call CP_SetFileSecurityW(StrPtr(dst), DACL_SECURITY_INFORMATION, dacl(0))
+End Function
+
+'MoveFileExW tells "access denied" also when the old target is open in another program. Opening it for
+'deleting tells the real reason (as "in use by another process"); OldErr is kept if that open works.
+Private Function WhyNoRename(dst As String, ByVal OldErr As Long) As Long
+  Dim h As Long, e As Long
+  WhyNoRename = OldErr
+  h = CP_CreateFileW(StrPtr(dst), DELETE_ACCESS, FILE_SHARE_ALL, 0, OPEN_EXISTING, 0, 0)
+  e = Err.LastDllError
+  If h <> INVALID_HANDLE_VALUE Then
+    Call CP_CloseHandle(h)
+  ElseIf e <> 0 Then
+    WhyNoRename = e
+  End If
+End Function
+
+'Reads a file's DACL as a security descriptor into Desc; False if there is none to read (no such file, a
+'drive without security such as FAT32). Its "inherited automatically" mark (SE_DACL_AUTO_INHERITED) is only
+'kept by SetFileSecurityW together with SE_DACL_AUTO_INHERIT_REQ: that is set too (control word, byte 3).
+Private Function ReadDacl(Path As String, Desc() As Byte) As Boolean
+  Dim need As Long
+  Call CP_GetFileSecurityW(StrPtr(Path), DACL_SECURITY_INFORMATION, ByVal 0&, 0, need)
+  If need < 20 Then Exit Function
+  ReDim Desc(0 To (need - 1))
+  If CP_GetFileSecurityW(StrPtr(Path), DACL_SECURITY_INFORMATION, Desc(0), need, need) = 0 Then Exit Function
+  If (Desc(3) And &H4) <> 0 Then Desc(3) = (Desc(3) Or &H1)
+  ReadDacl = True
+End Function
+
+'--- Opening the files (also again on Retry, T5.2) ---
+
+'Opens the source for reading, shared for everything, with OPEN_EXISTING: nothing on it is created, changed
+'or locked. Raw: unbuffered; where the volume refuses that (ERROR_INVALID_PARAMETER), buffered, and Raw
+'becomes False. Err.LastDllError tells why it failed.
+Private Function OpenSource(src As String, Raw As Boolean) As Long
+  Dim h As Long
+  If Raw Then
+    h = CP_CreateFileW(StrPtr(src), GENERIC_READ, FILE_SHARE_ALL, 0, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, 0)
+    If (h <> INVALID_HANDLE_VALUE) Or (Err.LastDllError <> ERROR_INVALID_PARAMETER) Then
+      OpenSource = h
+      Exit Function
+    End If
+    Raw = False
+  End If
+  OpenSource = CP_CreateFileW(StrPtr(src), GENERIC_READ, FILE_SHARE_ALL, 0, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, 0)
+End Function
+
+'Creates the file written (dst), emptying one that is there (only ever a file of this copy: new, temporary,
+'or an old target overwritten in place). Raw as in OpenSource.
+Private Function OpenTarget(dst As String, Raw As Boolean) As Long
+  Dim h As Long
+  If Raw Then
+    h = CP_CreateFileW(StrPtr(dst), GENERIC_WRITE, FILE_SHARE_READWRITE, 0, CREATE_ALWAYS, (FILE_ATTRIBUTE_NORMAL Or FILE_FLAG_NO_BUFFERING), 0)
+    If (h <> INVALID_HANDLE_VALUE) Or (Err.LastDllError <> ERROR_INVALID_PARAMETER) Then
+      OpenTarget = h
+      Exit Function
+    End If
+    Raw = False
+  End If
+  OpenTarget = CP_CreateFileW(StrPtr(dst), GENERIC_WRITE, FILE_SHARE_READWRITE, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0)
+End Function
+
+'False if a handle can't be used any more (its drive was unplugged, even if it is back now).
+Private Function HandleWorks(ByVal h As Long) As Boolean
+  Dim n As Currency
+  If h = INVALID_HANDLE_VALUE Then Exit Function
+  HandleWorks = (CP_GetFileSizeEx(h, n) <> 0)
+End Function
 
 'The source's timestamps and attributes on the finished target. Returns the status (Cancel job ends it).
 Private Function FinishFile(dst As String, Target As String, Info As CP_FILEDATA, Client As ICopyClient, ByVal ResetAttributes As Boolean, ByVal IsCut As Boolean, Result As COPY_RESULT, ByVal Status As Long) As Long
