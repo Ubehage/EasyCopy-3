@@ -1,4 +1,4 @@
-# EasyCopy 3 (v3.0.1)
+# EasyCopy 3 (v3.0.2)
 
 A small, **portable** file copier for Windows. It copies files and folders as
 fast as the disks allow, handles every error on the way, and always lets the copy go on, even when the
@@ -123,6 +123,10 @@ errors" off in the copy window makes EasyCopy3 ask about every error again.
 ---
 
 ## Recent changes
+
+(3.0.2):
+- A file that is overwritten is replaced by a new file: nothing of the old file is kept (its permissions,
+  owner and the like). The copy gets what any new file in that folder gets, as with a copy to a new name.
 
 (3.0.1):
 - A file that is already in the target is replaced only when its new copy is complete. Until then the old

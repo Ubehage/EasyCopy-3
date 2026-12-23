@@ -96,7 +96,6 @@ Private Const MEM_RELEASE As Long = &H8000&
 Private Const PAGE_READWRITE As Long = &H4
 Private Const PROGRESS_CANCEL As Long = 1
 Private Const MOVEFILE_REPLACE_EXISTING As Long = &H1
-Private Const DACL_SECURITY_INFORMATION As Long = &H4
 Private Const DELETE_ACCESS As Long = &H10000
 Private Const ERROR_ACCESS_DENIED As Long = 5
 Private Const ERROR_INVALID_PARAMETER As Long = 87
@@ -144,8 +143,6 @@ Private Declare Function CP_VirtualFree Lib "kernel32" Alias "VirtualFree" (ByVa
 Private Declare Function CP_MoveFileExW Lib "kernel32" Alias "MoveFileExW" (ByVal lpExistingFileName As Long, ByVal lpNewFileName As Long, ByVal dwFlags As Long) As Long
 Private Declare Function CP_GetDiskFreeSpaceExW Lib "kernel32" Alias "GetDiskFreeSpaceExW" (ByVal lpDirectoryName As Long, lpFreeBytesAvailable As Currency, lpTotalNumberOfBytes As Currency, lpTotalNumberOfFreeBytes As Currency) As Long
 Private Declare Function CP_GetFileSizeEx Lib "kernel32" Alias "GetFileSizeEx" (ByVal hFile As Long, lpFileSize As Currency) As Long
-Private Declare Function CP_GetFileSecurityW Lib "advapi32" Alias "GetFileSecurityW" (ByVal lpFileName As Long, ByVal RequestedInformation As Long, pSecurityDescriptor As Any, ByVal nLength As Long, lpnLengthNeeded As Long) As Long
-Private Declare Function CP_SetFileSecurityW Lib "advapi32" Alias "SetFileSecurityW" (ByVal lpFileName As Long, ByVal SecurityInformation As Long, pSecurityDescriptor As Any) As Long
 
 Dim m_Buffer As Long              'BLOCK_SIZE bytes from VirtualAlloc (page-aligned), kept until CopyCleanup
 Dim m_Client As ICopyClient       'the client during CopyFileExW (for its progress callback)
@@ -548,15 +545,15 @@ Private Sub ClearFile(Path As String)
   Call CP_DeleteFileW(StrPtr(Path))
 End Sub
 
-'Puts the finished temporary file in the old target's place with a rename over it (MoveFileExW). The old
-'target's DACL (who may do what with it) is put on the file afterwards, so it keeps what a file overwritten in
-'place kept before T5.1; its extra streams go, as they did then. FinishFile then sets the source's times and
-'attributes as before. (ReplaceFileW kept the same, but took about 10 ms a file: 15 times slower for small
-'files.) A cut-off copy (IsCut) that holds no more bytes than the old target is dropped instead and the old
-'target stays as it was (Result.KeptOld). A failure is asked about as "the target can't be created" (Retry,
-'Skip file, Cancel job); with Skip file or Cancel job the old target stays.
+'Puts the finished temporary file in the old target's place with a rename over it (MoveFileExW). The old file
+'is replaced by a new one (owner, 2026-12-23, T5.4): nothing of it carries over (permissions, owner,
+'compression, short name, streams); the file has what any new file in that folder gets, and FinishFile then
+'sets the source's times and attributes as for every copy. A cut-off copy (IsCut) that holds no more bytes
+'than the old target is dropped instead and the old target stays as it was (Result.KeptOld). A failure is
+'asked about as "the target can't be created" (Retry, Skip file, Cancel job); with Skip file or Cancel job
+'the old target stays.
 Private Function ReplaceTarget(tmp As String, dst As String, Target As String, Info As CP_FILEDATA, Old As CP_FILEDATA, Client As ICopyClient, ByVal IsCut As Boolean, Result As COPY_RESULT, ByVal Status As Long) As Long
-  Dim ok As Long, e As Long, a As Long, at As Long, special As Long, dacl() As Byte, hasDacl As Boolean
+  Dim ok As Long, e As Long, a As Long, at As Long, special As Long
   ReplaceTarget = Status
   If IsCut Then
     If Result.Copied <= SizeOf(Old) Then
@@ -568,7 +565,6 @@ Private Function ReplaceTarget(tmp As String, dst As String, Target As String, I
   special = (FILE_ATTRIBUTE_READONLY Or FILE_ATTRIBUTE_HIDDEN Or FILE_ATTRIBUTE_SYSTEM)
   'CopyFileExW gives the temporary file the source's attributes; FinishFile sets them again afterwards.
   If (Info.Attributes And special) <> 0 Then Call CP_SetFileAttributesW(StrPtr(tmp), FILE_ATTRIBUTE_NORMAL)
-  hasDacl = ReadDacl(dst, dacl)
   Do
     at = CP_GetFileAttributesW(StrPtr(dst))
     'A read-only, hidden or system file can't be renamed over: those attributes go first (as PrepareTarget).
@@ -591,7 +587,6 @@ Private Function ReplaceTarget(tmp As String, dst As String, Target As String, I
       Exit Function
     End If
   Loop
-  If hasDacl Then Call CP_SetFileSecurityW(StrPtr(dst), DACL_SECURITY_INFORMATION, dacl(0))
 End Function
 
 'MoveFileExW tells "access denied" also when the old target is open in another program. Opening it for
@@ -606,19 +601,6 @@ Private Function WhyNoRename(dst As String, ByVal OldErr As Long) As Long
   ElseIf e <> 0 Then
     WhyNoRename = e
   End If
-End Function
-
-'Reads a file's DACL as a security descriptor into Desc; False if there is none to read (no such file, a
-'drive without security such as FAT32). Its "inherited automatically" mark (SE_DACL_AUTO_INHERITED) is only
-'kept by SetFileSecurityW together with SE_DACL_AUTO_INHERIT_REQ: that is set too (control word, byte 3).
-Private Function ReadDacl(Path As String, Desc() As Byte) As Boolean
-  Dim need As Long
-  Call CP_GetFileSecurityW(StrPtr(Path), DACL_SECURITY_INFORMATION, ByVal 0&, 0, need)
-  If need < 20 Then Exit Function
-  ReDim Desc(0 To (need - 1))
-  If CP_GetFileSecurityW(StrPtr(Path), DACL_SECURITY_INFORMATION, Desc(0), need, need) = 0 Then Exit Function
-  If (Desc(3) And &H4) <> 0 Then Desc(3) = (Desc(3) Or &H1)
-  ReadDacl = True
 End Function
 
 '--- Opening the files (also again on Retry, T5.2) ---
