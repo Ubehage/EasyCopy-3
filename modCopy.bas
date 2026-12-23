@@ -190,10 +190,12 @@ End Function
 'beside it (TempName), which then takes its place (ReplaceTarget). Until then the old target stays as it
 'was, also after Skip file, Cancel job, Stop or a crash. A copy cut off by a read error (D8) replaces it
 'only if it holds more bytes than the old target, else the old target is kept (Result.KeptOld). If the
-'drive has no room for the temporary file beside the old target, the target is overwritten in place as
-'before T5.1. A new target is written directly (there is nothing to protect).
+'drive has no room for the temporary file beside the old target, the old target is deleted first and the
+'copy is written as a new file (DeleteOld, T5.5). A new target is written directly (there is nothing to
+'protect).
 Public Function CopyOneFile(Source As String, Target As String, Client As ICopyClient, ByVal ResetAttributes As Boolean, Result As COPY_RESULT) As Long
   Dim src As String, dst As String, tmp As String, info As CP_FILEDATA, old As CP_FILEDATA, st As Long, a As Long
+  Dim hadOld As Boolean
   Result.Status = COPYRESULT_DONE
   Result.Method = 0
   Result.Size = 0
@@ -216,13 +218,20 @@ Public Function CopyOneFile(Source As String, Target As String, Client As ICopyC
   tmp = dst
   If CP_GetFileAttributesExW(StrPtr(dst), 0, old) <> 0 Then
     If (old.Attributes And FILE_ATTRIBUTE_DIRECTORY) = 0 Then
+      hadOld = True
       If RoomFor(dst, Result.Size) Then tmp = TempName(dst)
     End If
   End If
-  If tmp = dst Then
-    PrepareTarget dst
-  Else
+  If tmp <> dst Then
     ClearFile tmp      'left by a copy that never ended (the worker was killed)
+  ElseIf hadOld Then
+    st = DeleteOld(dst, Target, Client, Result)
+    If st <> -1 Then
+      CopyOneFile = EndFile(Result, st)
+      Exit Function
+    End If
+  Else
+    PrepareTarget dst
   End If
   st = -1
   If Result.Size < SMALL_FILE_RAW Then st = CopyWithWindows(src, tmp, Client, Result)
@@ -532,11 +541,35 @@ Private Function TempName(dst As String) As String
 End Function
 
 'True if the target's drive has room for Size bytes beside the old target (1 MB to spare), or if that can't
-'be told. Else the target is overwritten in place, as before T5.1.
+'be told. Else the old target is deleted before the copy (DeleteOld).
 Private Function RoomFor(dst As String, ByVal Size As Currency) As Boolean
   Dim avail As Currency, total As Currency, allFree As Currency
   RoomFor = True
   If CP_GetDiskFreeSpaceExW(StrPtr(Left$(dst, InStrRev(dst, "\"))), avail, total, allFree) <> 0 Then RoomFor = (avail >= (Size + SPARE_RAW))
+End Function
+
+'No room for a second copy beside the old target (owner, 2026-12-23, T5.5): the old target is deleted first
+'and the copy is written as a new file, so it is the same as a copy to a new name (as with ReplaceTarget). A
+'read-only, hidden or system file loses those attributes first. A failure is asked about as "the target
+'can't be created" (Retry, Skip file, Cancel job); the old target then stays as it was. Returns -1 when the
+'old target is gone, else the status to end the file with.
+Private Function DeleteOld(dst As String, Target As String, Client As ICopyClient, Result As COPY_RESULT) As Long
+  Dim at As Long, e As Long, a As Long, special As Long
+  special = (FILE_ATTRIBUTE_READONLY Or FILE_ATTRIBUTE_HIDDEN Or FILE_ATTRIBUTE_SYSTEM)
+  Do
+    at = CP_GetFileAttributesW(StrPtr(dst))
+    If at = INVALID_FILE_ATTRIBUTES Then Exit Do
+    If (at And special) <> 0 Then Call CP_SetFileAttributesW(StrPtr(dst), (at And (Not special)))
+    If CP_DeleteFileW(StrPtr(dst)) <> 0 Then Exit Do
+    e = Err.LastDllError
+    If (at And special) <> 0 Then Call CP_SetFileAttributesW(StrPtr(dst), at)
+    a = Ask(Client, COPYERR_CREATETARGET, Target, 0, e, Result)
+    If a <> COPYANSWER_RETRY Then
+      DeleteOld = AnswerStatus(a)
+      Exit Function
+    End If
+  Loop
+  DeleteOld = -1
 End Function
 
 'Removes a file of this copy (also when read-only); nothing happens if there is none.
