@@ -125,19 +125,15 @@ errors" off in the copy window makes EasyCopy3 ask about every error again.
 ## Recent changes
 
 (3.0.3):
-- When a drive has no room for a second copy beside a file being overwritten, the old file is deleted first
-  and the copy is written as a new file, so it is the same as any other overwrite.
+- Fixed: on a nearly full drive, an overwritten file kept the old file's permissions and owner.
 
 (3.0.2):
-- A file that is overwritten is replaced by a new file: nothing of the old file is kept (its permissions,
-  owner and the like). The copy gets what any new file in that folder gets, as with a copy to a new name.
+- Fixed: an overwritten file kept the old file's permissions and owner.
 
 (3.0.1):
-- A file that is already in the target is replaced only when its new copy is complete. Until then the old
-  file stays as it was, also when the copy is skipped, cancelled or stopped. A copy cut off at a bad spot
-  replaces it only if it holds more than the old file.
-- Retry now works after a USB disk was unplugged and plugged in again.
-- EasyCopy3 keeps the Windows common controls loaded until it ends, so it can't crash while closing.
+- Fixed: an existing file was emptied before the copy started, so a failed copy could lose it.
+- Fixed: Retry did not work after a USB disk was unplugged and plugged in again.
+- Fixed: a possible crash when closing.
 
 ---
 
