@@ -24,3 +24,7 @@ End Function
 Private Function ICopyClient_CopyProgress(ByVal Done As Currency) As Boolean
   ICopyClient_CopyProgress = RunProgress(Done)
 End Function
+
+Private Function ICopyClient_VerifyProgress(ByVal Done As Currency) As Boolean
+  ICopyClient_VerifyProgress = RunVerifyProgress(Done)
+End Function

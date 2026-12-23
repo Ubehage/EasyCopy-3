@@ -1,4 +1,4 @@
-# EasyCopy 3 (v3.0.3)
+# EasyCopy 3 (v3.1.0)
 
 A small, **portable** file copier for Windows. It copies files and folders as
 fast as the disks allow, handles every error on the way, and always lets the copy go on, even when the
@@ -47,7 +47,7 @@ the same promise.
 - **Several jobs at once:** each job runs in its own window. Jobs that use different disks run side by side;
   a job that needs a disk another job is using waits in line and starts when that job ends.
 - **Options per source:** include subfolders, overwrite without asking, only missing or newer files, reset
-  attributes, ignore all errors, delete the source after copying (even after errors).
+  attributes, ignore all errors, verify the copy, delete the source after copying (even after errors).
 - **Shut down at end:** the PC shuts down when the job is done, after a 10 second countdown you can cancel.
   If other jobs are still running, it waits for them, and you can stop them or keep queued jobs from
   starting.
@@ -90,6 +90,7 @@ those saved jobs.
 | The target file can't be made or written (rights, in use, the disk is full) | Retry, Skip file, Cancel job |
 | The timestamps or attributes can't be set, or the source can't be deleted | Retry, Ignore, Cancel job |
 | The file is already in the target | Overwrite, Skip file, Cancel job |
+| The copy differs from the source (Verify after copy) | Retry (copy again), Ignore (keep the copy), Skip file, Cancel job |
 | A folder can't be read or made | Retry, Skip folder, Cancel job |
 
 The two check boxes ("Do the same for all errors of this kind", "Do the same for all errors in this job")
@@ -123,6 +124,13 @@ errors" off in the copy window makes EasyCopy3 ask about every error again.
 ---
 
 ## Recent changes
+
+(3.1.0):
+- Verify after copy: an option that reads each copy back and compares it with the source. The copy window
+  shows a map of the file, green where it matches and red where it differs.
+- Delete source after copy now moves the file by renaming it when the target is on the same drive.
+- With several sources selected, an option that differs between them shows grey and is left as it is,
+  and the target box shows "[multiple selected]".
 
 (3.0.3):
 - Fixed: on a nearly full drive, an overwritten file kept the old file's permissions and owner.

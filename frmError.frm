@@ -197,7 +197,7 @@ Friend Sub Setup(ByVal Kind As Long, Path As String, ByVal Offset As Currency, B
   If (Kind = COPYERR_LISTFOLDER) Or (Kind = COPYERR_CREATEFOLDER) Then t = "Folder: " Else t = "File:  "
   Call PaintText((t & Path), MARGIN_PX, y, (w - (2 * MARGIN_PX)), m_FontText, COLOR_TEXT, (DT_SINGLELINE Or DT_PATH_ELLIPSIS))
   y = (y + lineH + 3)
-  If ((Kind = COPYERR_READ) Or (Kind = COPYERR_WRITE)) And (Size > 0) Then
+  If ((Kind = COPYERR_READ) Or (Kind = COPYERR_WRITE) Or (Kind = COPYERR_VERIFY)) And (Size > 0) Then
     t = ("Where: at " & Num(Offset) & " of " & Num(Size) & " bytes (" & Format$((CDbl(Offset) / CDbl(Size)) * 100#, "0") & "%)")
     Call PaintText(t, MARGIN_PX, y, (w - (2 * MARGIN_PX)), m_FontText, COLOR_TEXT, DT_SINGLELINE)
     y = (y + lineH + 3)
@@ -324,6 +324,7 @@ Private Function Heading(ByVal Kind As Long) As String
     Case COPYERR_DELETE: Heading = "The source could not be deleted."
     Case COPYERR_LISTFOLDER: Heading = "The folder could not be read."
     Case COPYERR_CREATEFOLDER: Heading = "The target folder could not be created."
+    Case COPYERR_VERIFY: Heading = "The copy differs from the source."
     Case Else: Heading = KindText(Kind)
   End Select
 End Function
@@ -344,6 +345,7 @@ Private Function Explain(ByVal Kind As Long) As String
     Case COPYERR_DELETE: Explain = "The copy is made. Ignore leaves the source where it is."
     Case COPYERR_LISTFOLDER: Explain = "Skip folder leaves out everything in it (its target folder stays empty) and goes on."
     Case COPYERR_CREATEFOLDER: Explain = "Retry after fixing the target. Skip folder leaves out everything in it."
+    Case COPYERR_VERIFY: Explain = "The copy was read back and does not match what was read from the source (the place is red in the copy window). Retry copies the file again. Ignore keeps the copy as it is. Skip file deletes the copy."
   End Select
 End Function
 

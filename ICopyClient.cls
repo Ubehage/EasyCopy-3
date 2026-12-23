@@ -29,3 +29,9 @@ End Function
 'COPYRESULT_STOPPED.
 Public Function CopyProgress(ByVal Done As Currency) As Boolean
 End Function
+
+'Progress of the verify after copy (T6.3): Done bytes of the copy are read back and compared (0 when it
+'starts); modCopy's CopyMapState has the pieces' results so far. Return False to stop (as CopyProgress: the
+'copy is removed).
+Public Function VerifyProgress(ByVal Done As Currency) As Boolean
+End Function

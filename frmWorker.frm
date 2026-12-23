@@ -525,10 +525,18 @@ Private Sub ShowProgress()
     ElseIf RunFilesTotal > 0 Then
       f = (RunFilesDone / RunFilesTotal)
     End If
-    DrawItem 0, "Total", (SizeText(don, u, False) & " / " & SizeText(tot, u)), f
+    DrawItem 0, IIf(RunWithVerify, "Total (with verify)", "Total"), (SizeText(don, u, False) & " / " & SizeText(tot, u)), f
     If RunFilesTotal > 0 Then f = (RunFilesDone / RunFilesTotal) Else f = 0
     DrawItem 1, "Files", (Format$(RunFilesDone, "#,##0") & " / " & Format$(RunFilesTotal, "#,##0")), f
-    If Len(RunCurrentFile) > 0 Then
+    If (Len(RunCurrentFile) > 0) And CopyMapActive Then
+      'The verify after copy (T6.3): the bar is the map of the copy, green where it is the same, red where it
+      'differs.
+      tot = RawD(RunCurrentSize)
+      don = RawD(RunVerifyDone)
+      u = UnitOf(tot)
+      If tot > 0 Then f = (don / tot) Else f = 1
+      DrawItem 2, ("Verifying: " & FileNameOf(RunCurrentFile)), (SizeText(don, u, False) & " / " & SizeText(tot, u)), f, True
+    ElseIf Len(RunCurrentFile) > 0 Then
       tot = RawD(RunCurrentSize)
       don = RawD(RunCurrentDone)
       u = UnitOf(tot)
@@ -568,7 +576,8 @@ Private Sub ShowProgress()
 End Sub
 
 'Bar k (0-2): its label at the left, the numbers at the right, the bar and the percentage. f < 0: no bar.
-Private Sub DrawItem(ByVal k As Long, Label As String, Numbers As String, ByVal f As Double)
+'AsMap: the bar is the verify's map (DrawMap) instead of a filled part.
+Private Sub DrawItem(ByVal k As Long, Label As String, Numbers As String, ByVal f As Double, Optional ByVal AsMap As Boolean = False)
   Dim pX As Long, pY As Long, y As Long, w As Long, fw As Long
   pX = Screen.TwipsPerPixelX
   pY = Screen.TwipsPerPixelY
@@ -585,7 +594,9 @@ Private Sub DrawItem(ByVal k As Long, Label As String, Numbers As String, ByVal 
   picProg.Print FitEnd(Label, (((pX * BAR_W) - w) - (pX * 12)))
   picProg.Line (0, (pY * (y + 18)))-((pX * (BAR_W - 1)), (pY * (y + 32))), COLOR_CONTROLS, BF
   If f > 1 Then f = 1
-  If f > 0 Then
+  If AsMap Then
+    DrawMap y
+  ElseIf f > 0 Then
     fw = CLng((BAR_W - 2) * f)
     If fw > 0 Then picProg.Line (pX, (pY * (y + 19)))-((pX * fw), (pY * (y + 31))), COLOR_GREEN, BF
   End If
@@ -598,6 +609,53 @@ Private Sub DrawItem(ByVal k As Long, Label As String, Numbers As String, ByVal 
     picProg.Print (Int(f * 100) & "%")
     picProg.FontSize = 9
   End If
+End Sub
+
+'The verify's map (T6.3, idea 6) inside bar y's edge: one pixel column per part of the file (several pieces,
+'or one piece over several columns for a small file). A column is red if a piece in it differs, green when all
+'its pieces are checked and the same, and empty while it is not checked yet. Columns of one color are drawn
+'as one rectangle.
+Private Sub DrawMap(ByVal y As Long)
+  Dim pX As Long, pY As Long, w As Long, n As Long, x As Long, a As Long, b As Long, i As Long
+  Dim c As Long, runC As Long, runX As Long, bad As Boolean, notYet As Boolean
+  n = CopyMapPieces
+  If n < 1 Then Exit Sub
+  pX = Screen.TwipsPerPixelX
+  pY = Screen.TwipsPerPixelY
+  w = (BAR_W - 2)
+  runC = -1
+  For x = 0 To w
+    If x < w Then
+      a = CLng(Int((CDbl(x) * n) / w))
+      b = (CLng(Int((CDbl(x + 1) * n) / w)) - 1)
+      If b < a Then b = a
+      If b > (n - 1) Then b = (n - 1)
+      bad = False
+      notYet = False
+      For i = a To b
+        If CopyMapState(i) = 2 Then
+          bad = True
+          Exit For
+        ElseIf CopyMapState(i) = 0 Then
+          notYet = True
+        End If
+      Next
+      If bad Then
+        c = COLOR_RED
+      ElseIf notYet Then
+        c = COLOR_CONTROLS
+      Else
+        c = COLOR_GREEN
+      End If
+    Else
+      c = -2   'the end: draws the last run
+    End If
+    If c <> runC Then
+      If (runC >= 0) And (runC <> COLOR_CONTROLS) Then picProg.Line ((pX * (runX + 1)), (pY * (y + 19)))-((pX * x), (pY * (y + 31))), runC, BF
+      runC = c
+      runX = x
+    End If
+  Next
 End Sub
 
 'The errors frame: counts, lost bytes and the last failure.
@@ -615,6 +673,12 @@ Private Sub ShowErrors()
   picErr.CurrentX = (pX * 150)
   picErr.CurrentY = (pY * 6)
   picErr.Print ("Cut off:  " & Format$(RunFilesCutOff, "#,##0") & IIf(RunFilesCutOff = 1, " file", " files"))
+  If RunWithVerify Then
+    'Copies that differ from the source and were kept (T6.3).
+    picErr.CurrentX = (pX * 290)
+    picErr.CurrentY = (pY * 6)
+    picErr.Print ("Differ: " & Format$(RunFilesDiffer, "#,##0") & IIf(RunFilesDiffer = 1, " file", " files"))
+  End If
   picErr.CurrentX = 0
   picErr.CurrentY = (pY * 24)
   picErr.Print ("Lost:     " & SizeText(RawD(RunBytesLost), UnitOf(RawD(RunBytesLost))))
@@ -920,6 +984,7 @@ Private Sub WriteResult(ByVal Result As Long)
   t = (t & "FilesCopied=" & RunFilesCopied & vbCrLf & "FilesSkipped=" & RunFilesSkipped & vbCrLf & "Errors=" & RunErrors & vbCrLf)
   t = (t & "BytesTotal=" & Bytes(RunBytesTotal) & vbCrLf & "BytesDone=" & Bytes(RunBytesDone) & vbCrLf & "BytesLost=" & Bytes(RunBytesLost) & vbCrLf)
   t = (t & "FilesCutOff=" & RunFilesCutOff & vbCrLf & "LogFile=" & RunLogFile & vbCrLf)
+  If RunWithVerify Then t = (t & "FilesDiffer=" & RunFilesDiffer & vbCrLf)
   Call WriteUnicodeFile(JobResultFile, t)
 End Sub
 

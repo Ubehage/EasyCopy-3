@@ -13,7 +13,8 @@ Option Explicit
 '  Target=E:\Backup             the folder it is copied into: E:\Backup\Pictures (a drive root D:\ as
 '                               E:\Backup\D, as v2)
 '  Subfolders=1  Overwrite=0  OnlyNewer=0  ResetAttributes=0  IgnoreErrors=0  DeleteSource=0
-'  DeleteAfterErrors=0          the options (D4), 1 = on; defaults as shown (Subfolders on, the rest off)
+'  DeleteAfterErrors=0  Verify=0  the options (D4, T6.3), 1 = on; defaults as shown (Subfolders on, the
+'                               rest off)
 '  StartHidden=1                optional, saved jobs only: the job starts hidden (D11)
 '  LogErrors=1                  optional: every error (ignored ones too) goes into ErrorLog (owner,
 '  ErrorLog=D:\Logs\x.log       2026-12-07: optional, one file per job that the user picks); the file
@@ -45,6 +46,7 @@ Public Type JOB_SOURCE
   IgnoreErrors As Boolean       'every failure is answered automatically (never Retry), nothing waits
   DeleteSource As Boolean       'delete each source file once it is copied, and emptied source folders
   DeleteAfterErrors As Boolean  'also delete source files that were cut off by a read error
+  Verify As Boolean             'read each copy back and compare it with checksums taken while copying (T6.3)
 End Type
 
 Global JobName As String
@@ -101,6 +103,7 @@ Public Sub ParseJob(Text As String)
                 Case "ignoreerrors": .IgnoreErrors = b
                 Case "deletesource": .DeleteSource = b
                 Case "deleteaftererrors": .DeleteAfterErrors = b
+                Case "verify": .Verify = b
               End Select
             End With
           End If
@@ -127,7 +130,7 @@ Public Function JobText() As String
       p(i) = ("Source=" & .Path & vbCrLf & "Target=" & .Target & vbCrLf & _
         "Subfolders=" & Flag(.Subfolders) & vbCrLf & "Overwrite=" & Flag(.Overwrite) & vbCrLf & "OnlyNewer=" & Flag(.OnlyNewer) & vbCrLf & _
         "ResetAttributes=" & Flag(.ResetAttributes) & vbCrLf & "IgnoreErrors=" & Flag(.IgnoreErrors) & vbCrLf & _
-        "DeleteSource=" & Flag(.DeleteSource) & vbCrLf & "DeleteAfterErrors=" & Flag(.DeleteAfterErrors) & vbCrLf)
+        "DeleteSource=" & Flag(.DeleteSource) & vbCrLf & "DeleteAfterErrors=" & Flag(.DeleteAfterErrors) & vbCrLf & "Verify=" & Flag(.Verify) & vbCrLf)
     End With
   Next
   JobText = Join(p, "")

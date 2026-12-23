@@ -108,7 +108,11 @@ Private Sub DrawBox()
     UserControl.Line (.Left, .Top)-((.Right - Screen.TwipsPerPixelX), (.Bottom - Screen.TwipsPerPixelY)), GetBoxBackColor(), BF
   End With
   DrawBoxBorder
-  If m_Value = vbChecked Then DrawBoxChecked
+  If m_Value = vbChecked Then
+    DrawBoxChecked
+  ElseIf m_Value = vbGrayed Then
+    DrawBoxMixed
+  End If
 End Sub
 
 Private Sub DrawBoxBorder()
@@ -125,6 +129,26 @@ Private Sub DrawBoxChecked()
     UserControl.Line ((.Left + (Screen.TwipsPerPixelX * 3)), (.Top + (Screen.TwipsPerPixelY * 3)))-((.Right - (Screen.TwipsPerPixelX * 4)), (.Bottom - (Screen.TwipsPerPixelY * 4))), GetBoxCheckColor(), BF
   End With
 End Sub
+
+'vbGrayed: "mixed" (several items selected, and this option differs between them). A grey square where the
+'green one would be. A click makes it checked.
+Private Sub DrawBoxMixed()
+  With BoxRect
+    UserControl.Line ((.Left + (Screen.TwipsPerPixelX * 3)), (.Top + (Screen.TwipsPerPixelY * 3)))-((.Right - (Screen.TwipsPerPixelX * 4)), (.Bottom - (Screen.TwipsPerPixelY * 4))), GetBoxMixedColor(), BF
+  End With
+End Sub
+
+Private Function GetBoxMixedColor() As Long
+  If m_Enabled = False Then
+    GetBoxMixedColor = COLOR_OUTLINE
+  ElseIf m_IsPressed Then
+    GetBoxMixedColor = COLOR_BACKGROUND_DISABLED
+  ElseIf m_Hovering Then
+    GetBoxMixedColor = COLOR_TEXT_DISABLED
+  Else
+    GetBoxMixedColor = COLOR_OUTLINE_LIGHT
+  End If
+End Function
 
 Private Function GetTextColor() As Long
   If m_Enabled = False Then

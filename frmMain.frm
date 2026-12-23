@@ -395,6 +395,16 @@ Begin VB.Form frmMain
          Caption         =   "Even after errors"
          Enabled         =   0   'False
       End
+      Begin EasyCopy3.CheckBox chkVerify
+         Height          =   300
+         Left            =   4350
+         TabIndex        =   37
+         Top             =   2175
+         Width           =   3615
+         _ExtentX        =   6376
+         _ExtentY        =   529
+         Caption         =   "Verify after copy"
+      End
       Begin EasyCopy3.CheckBox chkLog
          Height          =   300
          Left            =   4350
@@ -441,7 +451,7 @@ Begin VB.Form frmMain
       Begin VB.Label lblFlagsNote
          AutoSize        =   -1  'True
          BackStyle       =   0  'Transparent
-         Caption         =   "(S, O, N, R, I, D, E in the list)"
+         Caption         =   "(S O N R I D E V in the list)"
          BeginProperty Font
             Name            =   "Consolas"
             Size            =   9
@@ -626,6 +636,19 @@ Dim m_DraftCancels As Long  'the shut-down cancel counter when the draft was fir
 Private Const JOBS_HEAD As String = "; EasyCopy3 jobs. One Key=Value per line; each Name= starts a job, each Source= a source with its options."
 Private Const SAVE_W As Long = 46          'the job row's Save button, pixels
 Private Const SAVE_H As Long = 19
+
+'The source options' check boxes (LoadOptions, T6.1).
+Private Const OPTION_SUBFOLDERS As Long = 1
+Private Const OPTION_OVERWRITE As Long = 2
+Private Const OPTION_NEWER As Long = 3
+Private Const OPTION_ATTRIBUTES As Long = 4
+Private Const OPTION_IGNORE As Long = 5
+Private Const OPTION_DELETE As Long = 6
+Private Const OPTION_DELERRORS As Long = 7
+Private Const OPTION_VERIFY As Long = 8
+Private Const OPTION_COUNT As Long = 8
+Private Const TARGET_MIXED As String = "[multiple selected]"   'the selected sources have different targets
+Dim m_TargetMixed As Boolean   'txtTarget shows TARGET_MIXED: no target is changed until it is edited
 
 Private Const JOBS_WIDTH As Long = 230     'the "Copy jobs" frame, pixels
 Private Const OPTIONS_WIDTH As Long = 500  'the "Options" frame, pixels
@@ -1124,6 +1147,7 @@ Private Sub MoveObjects()
   chkIgnore.Move (pX * 270), t
   chkDelete.Move chkIgnore.Left, (t + rowH)
   chkDelErrors.Move (chkIgnore.Left + (pX * 25)), (t + (rowH * 2))
+  chkVerify.Move chkIgnore.Left, (t + (rowH * 3))
   'The job's error log, where "Keep window on top" was (owner, 2026-12-07): the check box, and a button with
   'the chosen file's name that opens the Save-as dialog.
   chkLog.Move chkIgnore.Left, (t + (rowH * 4))
@@ -1799,7 +1823,7 @@ Private Function SourceText(ByVal Src As Long, ByVal Column As Long) As String
 End Function
 
 'The options in short (lblFlagsNote): S subfolders, O overwrite, N only missing or newer, R reset
-'attributes, I ignore errors, D delete source, E even after errors.
+'attributes, I ignore errors, D delete source, E even after errors, V verify after copy.
 Private Function OptionLetters(s As JOB_SOURCE) As String
   Dim t As String
   If s.Subfolders Then t = (t & " S")
@@ -1809,6 +1833,7 @@ Private Function OptionLetters(s As JOB_SOURCE) As String
   If s.IgnoreErrors Then t = (t & " I")
   If s.DeleteSource Then t = (t & " D")
   If s.DeleteSource And s.DeleteAfterErrors Then t = (t & " E")
+  If s.Verify Then t = (t & " V")
   OptionLetters = Trim$(t)
 End Function
 
@@ -1912,10 +1937,13 @@ End Sub
 
 '--- Options of the selected sources ---
 
-'Shows the first selected source's options; the frame's title says how many are selected. Nothing
-'selected, or the job runs: the source options can't be changed.
+'Shows the selected sources' options; the frame's title says how many are selected. With several selected
+'(idea 2, T6.1), an option that differs between them is grey ("mixed": each keeps its own until the box is
+'clicked) and differing targets show TARGET_MIXED. Nothing selected, or the job runs: the source options
+'can't be changed.
 Private Sub LoadOptions()
-  Dim n As Long, r As Long, ok As Boolean
+  Dim n As Long, r As Long, ok As Boolean, k As Long, i As Long, t As String
+  Dim cnt(1 To OPTION_COUNT) As Long
   If m_Selected > 0 Then n = lvSources.SelectedCount
   Select Case n
     Case 0: fraOptions.Caption = "Options (no source selected)"
@@ -1923,44 +1951,94 @@ Private Sub LoadOptions()
     Case Else: fraOptions.Caption = ("Options (" & n & " sources selected)")
   End Select
   ok = ((n > 0) And (IsActive(m_Selected) = False))
-  ChangedByCode = True
+  m_TargetMixed = False
+  'Per option: how many of the selected sources have it on.
   If n > 0 Then
     r = lvSources.NextSelected(-1)
-    With m_Jobs(m_Selected).Sources(m_Order(r)).Src
-      txtTarget.Text = .Target
-      SetCheck chkSubfolders, .Subfolders
-      SetCheck chkOverwrite, .Overwrite
-      SetCheck chkNewer, .OnlyNewer
-      SetCheck chkAttributes, .ResetAttributes
-      SetCheck chkIgnore, .IgnoreErrors
-      SetCheck chkDelete, .DeleteSource
-      SetCheck chkDelErrors, .DeleteAfterErrors
-    End With
-  Else
-    'Nothing selected: the boxes show nothing (not the last source's options).
-    txtTarget.Text = ""
-    SetCheck chkSubfolders, False
-    SetCheck chkOverwrite, False
-    SetCheck chkNewer, False
-    SetCheck chkAttributes, False
-    SetCheck chkIgnore, False
-    SetCheck chkDelete, False
-    SetCheck chkDelErrors, False
+    t = m_Jobs(m_Selected).Sources(m_Order(r)).Src.Target
+    Do While r >= 0
+      i = m_Order(r)
+      If m_Jobs(m_Selected).Sources(i).Src.Target <> t Then m_TargetMixed = True
+      For k = 1 To OPTION_COUNT
+        If OptionValue(m_Jobs(m_Selected).Sources(i).Src, k) Then cnt(k) = (cnt(k) + 1)
+      Next
+      r = lvSources.NextSelected(r)
+    Loop
   End If
+  ChangedByCode = True
+  If m_TargetMixed Then
+    txtTarget.ForeColor = COLOR_TEXT_DISABLED
+    txtTarget.Text = TARGET_MIXED
+  Else
+    txtTarget.ForeColor = COLOR_TEXT
+    txtTarget.Text = t
+  End If
+  'Nothing selected: the boxes show nothing (not the last source's options).
+  For k = 1 To OPTION_COUNT
+    If cnt(k) = 0 Then
+      i = vbUnchecked
+    ElseIf cnt(k) = n Then
+      i = vbChecked
+    Else
+      i = vbGrayed
+    End If
+    If OptionBox(k).Value <> i Then OptionBox(k).Value = i
+  Next
   ChangedByCode = False
   SetEnabled txtTarget, ok
   SetEnabled cmdBrowse, ok
-  SetEnabled chkSubfolders, ok
-  SetEnabled chkOverwrite, ok
-  SetEnabled chkNewer, ok
-  SetEnabled chkAttributes, ok
-  SetEnabled chkIgnore, ok
-  SetEnabled chkDelete, ok
-  SetEnabled chkDelErrors, (ok And (chkDelete.Value = vbChecked))
+  For k = 1 To OPTION_COUNT
+    If k = OPTION_DELERRORS Then
+      SetEnabled OptionBox(k), (ok And (chkDelete.Value = vbChecked))
+    Else
+      SetEnabled OptionBox(k), ok
+    End If
+  Next
 End Sub
 
-Private Sub SetCheck(Box As CheckBox, ByVal Value As Boolean)
-  If Value Then Box.Value = vbChecked Else Box.Value = vbUnchecked
+'The check box of option k (OPTION_*).
+Private Function OptionBox(ByVal k As Long) As CheckBox
+  Select Case k
+    Case OPTION_SUBFOLDERS: Set OptionBox = chkSubfolders
+    Case OPTION_OVERWRITE: Set OptionBox = chkOverwrite
+    Case OPTION_NEWER: Set OptionBox = chkNewer
+    Case OPTION_ATTRIBUTES: Set OptionBox = chkAttributes
+    Case OPTION_IGNORE: Set OptionBox = chkIgnore
+    Case OPTION_DELETE: Set OptionBox = chkDelete
+    Case OPTION_DELERRORS: Set OptionBox = chkDelErrors
+    Case OPTION_VERIFY: Set OptionBox = chkVerify
+  End Select
+End Function
+
+'A source's option k (OPTION_*).
+Private Function OptionValue(s As JOB_SOURCE, ByVal k As Long) As Boolean
+  Select Case k
+    Case OPTION_SUBFOLDERS: OptionValue = s.Subfolders
+    Case OPTION_OVERWRITE: OptionValue = s.Overwrite
+    Case OPTION_NEWER: OptionValue = s.OnlyNewer
+    Case OPTION_ATTRIBUTES: OptionValue = s.ResetAttributes
+    Case OPTION_IGNORE: OptionValue = s.IgnoreErrors
+    Case OPTION_DELETE: OptionValue = s.DeleteSource
+    Case OPTION_DELERRORS: OptionValue = s.DeleteAfterErrors
+    Case OPTION_VERIFY: OptionValue = s.Verify
+  End Select
+End Function
+
+'The placeholder is taken as a whole: typing replaces it (T6.1). On focus (Tab) and after a click, which
+'would otherwise put the caret into it.
+Private Sub txtTarget_GotFocus()
+  SelectPlaceholder
+End Sub
+
+Private Sub txtTarget_MouseUp(Button As Integer, Shift As Integer, X As Single, Y As Single)
+  SelectPlaceholder
+End Sub
+
+Private Sub SelectPlaceholder()
+  If m_TargetMixed Then
+    txtTarget.SelStart = 0
+    txtTarget.SelLength = Len(txtTarget.Text)
+  End If
 End Sub
 
 'Puts an option into every selected source. Which: the COL_*-free option number below.
@@ -1991,6 +2069,7 @@ Private Sub ApplyOption(ByVal Which As Long)
           .Src.DeleteSource = (chkDelete.Value = vbChecked)
           If .Src.DeleteSource = False Then .Src.DeleteAfterErrors = False
         Case 8: .Src.DeleteAfterErrors = (chkDelErrors.Value = vbChecked)
+        Case 9: .Src.Verify = (chkVerify.Value = vbChecked)
       End Select
     End With
     r = lvSources.NextSelected(r)
@@ -1999,8 +2078,18 @@ Private Sub ApplyOption(ByVal Which As Long)
   UpdateJobControls
 End Sub
 
+'An edit of the placeholder (T6.1) makes the text the target of every selected source.
 Private Sub txtTarget_Change()
+  If ChangedByCode Then Exit Sub
+  If m_TargetMixed Then
+    m_TargetMixed = False
+    txtTarget.ForeColor = COLOR_TEXT
+  End If
   ApplyOption 1
+End Sub
+
+Private Sub chkVerify_Click()
+  ApplyOption 9
 End Sub
 
 Private Sub cmdBrowse_Click()

@@ -13,6 +13,10 @@ Option Explicit
 '  - "Delete source": a source file is deleted once it is copied whole; a file cut off by a read error
 '    only with "delete even after errors"; a file that was not copied, never. Source folders are removed
 '    when they are empty afterwards.
+'  - "Delete source" on the same volume moves each file by a rename (T6.2, MoveSourceFile): no data is read
+'    or written; any failure falls back to copy and delete.
+'  - "Verify after copy" (T6.3): each copy is read back and compared (modCopy); a difference is an error
+'    (COPYERR_VERIFY), and a copy kept by Ignore does not delete its source unless "even after errors".
 '  - Folders get the source's timestamps and attributes after their content.
 '  - Failures go to RunError: answered at once with "ignore errors" (never Retry, so nothing waits or
 '    loops), else asked through the worker's window. Each is counted, and written once to the job's error
@@ -42,6 +46,9 @@ Global RunPause As Boolean          'set by the window (Pause): the job waits at
 Global RunFilesCutOff As Long       'files cut off at a read error (D8)
 Global RunLastError As String       'the last failure, one line (T3.2)
 Global RunLogFile As String         'the error log written last, "" = none yet
+Global RunWithVerify As Boolean     'a source has "verify after copy": its bytes count twice in the totals (T6.3)
+Global RunVerifyDone As Currency    'raw: bytes of the current file read back and compared so far (T6.3)
+Global RunFilesDiffer As Long       'files whose copy differs from the source, kept by Ignore (T6.3)
 
 Private Const FILE_ATTRIBUTE_READONLY As Long = &H1
 Private Const FILE_ATTRIBUTE_HIDDEN As Long = &H2
@@ -64,12 +71,14 @@ Private Const ERROR_FILE_NOT_FOUND As Long = 2
 Private Const ERROR_NO_MORE_FILES As Long = 18
 Private Const ERROR_ALREADY_EXISTS As Long = 183
 Private Const ERROR_DIR_NOT_EMPTY As Long = 145
+Private Const ERROR_NOT_SAME_DEVICE As Long = 17
+Private Const MOVEFILE_REPLACE_EXISTING As Long = &H1
 Private Const FIND_EX_INFO_BASIC As Long = 1
 Private Const FIND_FIRST_EX_LARGE_FETCH As Long = 2
 Private Const FORMAT_MESSAGE_FROM_SYSTEM As Long = &H1000
 Private Const FORMAT_MESSAGE_IGNORE_INSERTS As Long = &H200
 Private Const TICK_MS As Long = 50          'DoEvents at most this often while copying
-Private Const RUN_KINDS As Long = 10        'COPYERR_* kinds 1 to 10
+Private Const RUN_KINDS As Long = 11        'COPYERR_* kinds 1 to 11
 
 Private Type RN_FILETIME
   Low As Long
@@ -127,6 +136,7 @@ Private Declare Function RN_SetFileAttributesW Lib "kernel32" Alias "SetFileAttr
 Private Declare Function RN_CreateDirectoryW Lib "kernel32" Alias "CreateDirectoryW" (ByVal lpPathName As Long, ByVal lpSecurityAttributes As Long) As Long
 Private Declare Function RN_RemoveDirectoryW Lib "kernel32" Alias "RemoveDirectoryW" (ByVal lpPathName As Long) As Long
 Private Declare Function RN_DeleteFileW Lib "kernel32" Alias "DeleteFileW" (ByVal lpFileName As Long) As Long
+Private Declare Function RN_MoveFileExW Lib "kernel32" Alias "MoveFileExW" (ByVal lpExistingFileName As Long, ByVal lpNewFileName As Long, ByVal dwFlags As Long) As Long
 Private Declare Function RN_CreateFileW Lib "kernel32" Alias "CreateFileW" (ByVal lpFileName As Long, ByVal dwDesiredAccess As Long, ByVal dwShareMode As Long, ByVal lpSecurityAttributes As Long, ByVal dwCreationDisposition As Long, ByVal dwFlagsAndAttributes As Long, ByVal hTemplateFile As Long) As Long
 Private Declare Function RN_SetFileTime Lib "kernel32" Alias "SetFileTime" (ByVal hFile As Long, lpCreationTime As Any, lpLastAccessTime As Any, lpLastWriteTime As Any) As Long
 Private Declare Function RN_WriteFile Lib "kernel32" Alias "WriteFile" (ByVal hFile As Long, ByVal lpBuffer As Long, ByVal nNumberOfBytesToWrite As Long, lpNumberOfBytesWritten As Long, ByVal lpOverlapped As Long) As Long
@@ -145,6 +155,7 @@ Dim m_Cancelled As Boolean         'Cancel job was answered
 Dim m_UseFindEx As Boolean
 Dim m_KindAnswer(1 To RUN_KINDS) As Long   'per COPYERR_* kind: the answer given for all of them, 0 = ask
 Dim m_AllAnswer As Long            'the error dialog's "all errors": that answer for every error that has it, 0 = ask
+Dim m_NoRename As Boolean          'this source's target is on another volume: no move by rename (T6.2)
 
 '--- The job ---
 
@@ -170,6 +181,12 @@ Public Function RunJob() As Long
   RunCurrentFile = ""
   RunLastError = ""
   RunLogFile = ""
+  RunVerifyDone = 0
+  RunFilesDiffer = 0
+  RunWithVerify = False
+  For i = 1 To JobSourceCount
+    If JobSources(i).Verify Then RunWithVerify = True
+  Next
   'Count first, so the progress has totals.
   RunCounting = True
   For i = 1 To JobSourceCount
@@ -181,6 +198,7 @@ Public Function RunJob() As Long
     If RunStop Or m_Cancelled Then Exit For
     m_Src = JobSources(i)
     m_LogFolder = StripSlash(m_Src.Target)
+    m_NoRename = False
     CopySource
   Next
   CopyCleanup
@@ -274,20 +292,31 @@ Private Sub CopyFile(src As String, dst As String, Entry As RN_ENTRY)
       End If
     End If
   End If
-  Call CopyOneFile(src, dst, m_Client, m_Src.ResetAttributes, r)
+  'Delete source after: on the same volume the file is moved by a rename instead (T6.2).
+  If m_Src.DeleteSource And (m_NoRename = False) Then
+    If MoveSourceFile(src, dst, Entry) Then Exit Sub
+    If RunStop Or m_Cancelled Then Exit Sub
+  End If
+  RunVerifyDone = 0
+  Call CopyOneFile(src, dst, m_Client, m_Src.ResetAttributes, r, m_Src.Verify)
   If (r.Status = COPYRESULT_STOPPED) Or (r.Status = COPYRESULT_CANCELLED) Then
     'Not done: the progress stays where the file was given up.
     If r.Status = COPYRESULT_STOPPED Then RunStop = True Else m_Cancelled = True
     Exit Sub
   End If
   RunFilesDone = (RunFilesDone + 1)
-  RunBytesDone = (m_BytesBase + Entry.Size)
+  RunBytesDone = (m_BytesBase + (Entry.Size * Passes(m_Src.Verify)))
   RunCurrentDone = Entry.Size
   RunBytesLost = (RunBytesLost + r.Lost)
+  If r.VerifyFailed Then
+    'The copy differs from the source and Ignore kept it (T6.3): it counts as a file with errors.
+    RunFilesDiffer = (RunFilesDiffer + 1)
+    WriteLog ("The copy differs from the source, kept: " & src)
+  End If
   Select Case r.Status
     Case COPYRESULT_DONE
       RunFilesCopied = (RunFilesCopied + 1)
-      If m_Src.DeleteSource Then DeleteSourceFile src
+      If m_Src.DeleteSource And ((r.VerifyFailed = False) Or m_Src.DeleteAfterErrors) Then DeleteSourceFile src
     Case COPYRESULT_CUTOFF
       RunFilesCopied = (RunFilesCopied + 1)
       RunFilesCutOff = (RunFilesCutOff + 1)
@@ -310,9 +339,51 @@ End Sub
 Private Sub SkipFile(Entry As RN_ENTRY)
   RunFilesDone = (RunFilesDone + 1)
   RunFilesSkipped = (RunFilesSkipped + 1)
-  RunBytesDone = (m_BytesBase + Entry.Size)
+  RunBytesDone = (m_BytesBase + (Entry.Size * Passes(m_Src.Verify)))
   Tick False
 End Sub
+
+'"Delete source after" (T6.2): moves the source file into the target with a rename (MoveFileExW without
+'MOVEFILE_COPY_ALLOWED), which reads and writes no data. An existing target is replaced (the overwrite and
+'"only newer" questions are answered before this); read-only, hidden or system go off it first and come back
+'when the rename fails. The file keeps its own permissions, owner, compression and times (owner,
+'2026-12-23, as a move in Explorer); "Reset attributes" is applied to it. Returns False when it was not
+'moved: then it is copied and deleted as before, and that copy asks its own errors. Error 17 (another
+'volume) ends the tries for the rest of this source. Nothing is verified: no data was copied.
+Private Function MoveSourceFile(src As String, dst As String, Entry As RN_ENTRY) As Boolean
+  Dim s As String, d As String, at As Long, special As Long, fl As Long, e As Long, ans As Long
+  s = LongPath(src)
+  d = LongPath(dst)
+  special = (FILE_ATTRIBUTE_READONLY Or FILE_ATTRIBUTE_HIDDEN Or FILE_ATTRIBUTE_SYSTEM)
+  at = RN_GetFileAttributesW(StrPtr(d))
+  If at <> INVALID_FILE_ATTRIBUTES Then
+    If (at And FILE_ATTRIBUTE_DIRECTORY) <> 0 Then Exit Function   'a folder of that name: the copy says so
+    fl = MOVEFILE_REPLACE_EXISTING
+    If (at And special) <> 0 Then Call RN_SetFileAttributesW(StrPtr(d), (at And (Not special)))
+  End If
+  If RN_MoveFileExW(StrPtr(s), StrPtr(d), fl) = 0 Then
+    e = Err.LastDllError
+    If at <> INVALID_FILE_ATTRIBUTES Then
+      If (at And special) <> 0 Then Call RN_SetFileAttributesW(StrPtr(d), at)
+    End If
+    If e = ERROR_NOT_SAME_DEVICE Then m_NoRename = True
+    Exit Function
+  End If
+  MoveSourceFile = True
+  If m_Src.ResetAttributes Then
+    Do
+      If RN_SetFileAttributesW(StrPtr(d), FILE_ATTRIBUTE_NORMAL) <> 0 Then Exit Do
+      ans = RunError(COPYERR_ATTRIBUTES, dst, 0, Err.LastDllError)
+      If ans = COPYANSWER_CANCELJOB Then m_Cancelled = True
+      If ans <> COPYANSWER_RETRY Then Exit Do
+    Loop
+  End If
+  RunFilesDone = (RunFilesDone + 1)
+  RunFilesCopied = (RunFilesCopied + 1)
+  RunBytesDone = (m_BytesBase + (Entry.Size * Passes(m_Src.Verify)))
+  RunCurrentDone = Entry.Size
+  Tick True
+End Function
 
 '--- Counting ---
 
@@ -321,22 +392,27 @@ Private Sub CountSource(Src As JOB_SOURCE)
   p = StripSlash(Src.Path)
   If RN_GetFileAttributesExW(StrPtr(LongPath(p)), 0, info) = 0 Then Exit Sub
   If (info.Attributes And FILE_ATTRIBUTE_DIRECTORY) <> 0 Then
-    CountFolder p, Src.Subfolders
+    CountFolder p, Src.Subfolders, Src.Verify
   Else
     RunFilesTotal = (RunFilesTotal + 1)
-    RunBytesTotal = (RunBytesTotal + SizeOf(info.SizeLow, info.SizeHigh))
+    RunBytesTotal = (RunBytesTotal + (SizeOf(info.SizeLow, info.SizeHigh) * Passes(Src.Verify)))
   End If
 End Sub
 
-Private Sub CountFolder(Path As String, ByVal Subfolders As Boolean)
+'How often a file's bytes go through the progress: once, or twice with the verify after copy (T6.3).
+Private Function Passes(ByVal Verify As Boolean) As Long
+  If Verify Then Passes = 2 Else Passes = 1
+End Function
+
+Private Sub CountFolder(Path As String, ByVal Subfolders As Boolean, ByVal Verify As Boolean)
   Dim list() As RN_ENTRY, n As Long, i As Long
   If ListFolderQuiet(Path, list, n) = False Then Exit Sub
   For i = 1 To n
     If (list(i).Attributes And FILE_ATTRIBUTE_DIRECTORY) = 0 Then
       RunFilesTotal = (RunFilesTotal + 1)
-      RunBytesTotal = (RunBytesTotal + list(i).Size)
+      RunBytesTotal = (RunBytesTotal + (list(i).Size * Passes(Verify)))
     ElseIf Subfolders And ((list(i).Attributes And FILE_ATTRIBUTE_REPARSE_POINT) = 0) Then
-      CountFolder JoinPath(Path, list(i).Name), True
+      CountFolder JoinPath(Path, list(i).Name), True, Verify
       If RunStop Then Exit Sub
     End If
   Next
@@ -535,7 +611,7 @@ Public Function RunError(ByVal Kind As Long, Path As String, ByVal Offset As Cur
     a = m_AllAnswer
   ElseIf m_Src.IgnoreErrors Or RunIgnoreAll Then
     Select Case Kind
-      Case COPYERR_READ, COPYERR_TIMESTAMPS, COPYERR_ATTRIBUTES, COPYERR_DELETE
+      Case COPYERR_READ, COPYERR_TIMESTAMPS, COPYERR_ATTRIBUTES, COPYERR_DELETE, COPYERR_VERIFY
         a = COPYANSWER_IGNORE
       Case Else
         a = COPYANSWER_SKIPFILE
@@ -575,6 +651,15 @@ Public Function RunProgress(ByVal Done As Currency) As Boolean
   RunProgress = ((RunStop = False) And (m_Cancelled = False))
 End Function
 
+'Progress of the verify after copy (T6.3): Done bytes of the current file are read back and compared. The
+'total counts the file's copy and then its verify. Returns False to stop.
+Public Function RunVerifyProgress(ByVal Done As Currency) As Boolean
+  RunBytesDone = (m_BytesBase + RunCurrentSize + Done)
+  RunVerifyDone = Done
+  Tick False
+  RunVerifyProgress = ((RunStop = False) And (m_Cancelled = False))
+End Function
+
 'Lets the window work (its timer shows the progress and takes commands), at most every TICK_MS. While
 'the window's Pause is on, the job waits here, between two blocks (the current files stay open, shared).
 Private Sub Tick(ByVal Always As Boolean)
@@ -603,6 +688,7 @@ Public Function KindText(ByVal Kind As Long) As String
     Case COPYERR_DELETE: KindText = "Can't delete the source"
     Case COPYERR_LISTFOLDER: KindText = "Can't list the folder"
     Case COPYERR_CREATEFOLDER: KindText = "Can't create the folder"
+    Case COPYERR_VERIFY: KindText = "The copy differs from the source"
     Case Else: KindText = ("Error " & Kind)
   End Select
 End Function
@@ -708,6 +794,7 @@ Public Function KindNoun(ByVal Kind As Long) As String
     Case COPYERR_DELETE: KindNoun = "delete"
     Case COPYERR_LISTFOLDER: KindNoun = "folder read"
     Case COPYERR_CREATEFOLDER: KindNoun = "folder create"
+    Case COPYERR_VERIFY: KindNoun = "verify"
     Case Else: KindNoun = "other"
   End Select
 End Function

@@ -23,6 +23,9 @@ Option Explicit
 '  - An existing target is never emptied before the copy has succeeded (T5.1): the copy goes to a temporary
 '    file beside it, which takes its place only when the copy is done (CopyOneFile, ReplaceTarget).
 '  - Retry works after a drive was unplugged and plugged in again (T5.2): the file is opened again (CopyOwn).
+'  - Verify after copy (T6.3, optional): a CRC-32 of each piece of the source is taken while it is copied, so
+'    the source is still read once; the copy is then read back from the disk and compared piece by piece
+'    (CheckCopy, VerifyCopy). The pieces' results are the map the copy window shows (CopyMapState).
 '
 'Sizes and offsets are "raw" Currency: the Currency's 64-bit integer is the number of bytes (value =
 'bytes / 10000), so it can be passed to the API as a LARGE_INTEGER as it is.
@@ -38,6 +41,8 @@ Public Const COPYERR_TARGETEXISTS As Long = 7  'the target exists and Overwrite 
 Public Const COPYERR_DELETE As Long = 8        'a source file or folder could not be deleted ("delete source")
 Public Const COPYERR_LISTFOLDER As Long = 9    'a source folder could not be listed
 Public Const COPYERR_CREATEFOLDER As Long = 10 'a target folder could not be created
+'Verify after copy (T6.3):
+Public Const COPYERR_VERIFY As Long = 11       'the copy differs from the source, or could not be read back (Offset: the first bad piece)
 
 Public Const COPYANSWER_RETRY As Long = 1
 Public Const COPYANSWER_IGNORE As Long = 2     'read: cut the file off here (D8); timestamps/attributes: go on
@@ -62,7 +67,16 @@ Public Type COPY_RESULT
   Lost As Currency     'bytes of a cut file not copied (raw)
   Errors As Long       'failures reported to the client for this file
   KeptOld As Boolean   'cut off, and the existing target held as many bytes or more: it was kept (T5.1)
+  Verified As Boolean  'verify after copy: the copy was read back and is the same as the source (T6.3)
+  VerifyFailed As Boolean  'verify after copy: it differs (or could not be read back), and Ignore kept it
 End Type
+
+'The map of the verify after copy (T6.3), for the copy window: the file in CopyMapPieces pieces, each 0 = not
+'checked yet, 1 = the same as the source, 2 = differs (or could not be read back). CopyMapActive is True while
+'a file is being verified.
+Global CopyMapActive As Boolean
+Global CopyMapPieces As Long
+Global CopyMapState() As Byte      '0 to CopyMapPieces - 1
 
 Private Const BLOCK_SIZE As Long = 4194304     '4 MB
 Private Const PIECE_SIZE As Long = 4096        'reads after a failed block (D8)
@@ -70,6 +84,8 @@ Private Const ALIGN_SIZE As Long = 4096        'unbuffered I/O: offsets and leng
 Private Const SMALL_FILE_RAW As Currency = 104.8576@   '1 MB
 Private Const SPARE_RAW As Currency = 104.8576@        'free space kept beyond a temporary file (T5.1): 1 MB
 Private Const TEMP_EXT As String = ".EasyCopy3.tmp"    'the temporary file beside an existing target (T5.1)
+Private Const MAX_PIECES As Long = 4096        'verify (T6.3): a file has at most this many checksums
+Private Const MIN_PIECE As Long = 4096         'and each covers at least this many bytes (a power of two)
 
 Private Const GENERIC_READ As Long = &H80000000
 Private Const GENERIC_WRITE As Long = &H40000000
@@ -143,6 +159,10 @@ Private Declare Function CP_VirtualFree Lib "kernel32" Alias "VirtualFree" (ByVa
 Private Declare Function CP_MoveFileExW Lib "kernel32" Alias "MoveFileExW" (ByVal lpExistingFileName As Long, ByVal lpNewFileName As Long, ByVal dwFlags As Long) As Long
 Private Declare Function CP_GetDiskFreeSpaceExW Lib "kernel32" Alias "GetDiskFreeSpaceExW" (ByVal lpDirectoryName As Long, lpFreeBytesAvailable As Currency, lpTotalNumberOfBytes As Currency, lpTotalNumberOfFreeBytes As Currency) As Long
 Private Declare Function CP_GetFileSizeEx Lib "kernel32" Alias "GetFileSizeEx" (ByVal hFile As Long, lpFileSize As Currency) As Long
+Private Declare Function CP_RtlComputeCrc32 Lib "ntdll" Alias "RtlComputeCrc32" (ByVal dwInitial As Long, ByVal pData As Long, ByVal iLen As Long) As Long
+Private Declare Function CP_GetModuleHandleW Lib "kernel32" Alias "GetModuleHandleW" (ByVal lpModuleName As Long) As Long
+Private Declare Function CP_GetProcAddress Lib "kernel32" Alias "GetProcAddress" (ByVal hModule As Long, ByVal lpProcName As String) As Long
+Private Declare Sub CP_CopyMemory Lib "kernel32" Alias "RtlMoveMemory" (Destination As Any, ByVal Source As Long, ByVal Length As Long)
 
 Dim m_Buffer As Long              'BLOCK_SIZE bytes from VirtualAlloc (page-aligned), kept until CopyCleanup
 Dim m_Client As ICopyClient       'the client during CopyFileExW (for its progress callback)
@@ -150,13 +170,20 @@ Dim m_Stopped As Boolean          'the client stopped CopyFileExW
 Dim m_RootName() As String        'sector-size answers per volume root (CanUnbuffer)
 Dim m_RootOK() As Boolean
 Dim m_RootCount As Long
+'Verify after copy (T6.3): CRC32 per piece of the source (taken while copying) and of the copy (read back).
+Dim m_PieceSize As Double         'bytes per piece, a power of two
+Dim m_SrcCrc() As Long            '0 to CopyMapPieces - 1
+Dim m_DstCrc() As Long
+Dim m_CrcWay As Long              '0 = not decided yet, 1 = ntdll's RtlComputeCrc32, 2 = own table (CrcOwn)
+Dim m_CrcTable(0 To 255) As Long
+Dim m_CrcBytes() As Byte          'CrcOwn's copy of the data
 
 '--- Public ---
 
 'The answers that make sense for a kind of failure, as bits: 2 ^ COPYANSWER_*.
 Public Function CopyAnswersFor(ByVal Kind As Long) As Long
   Select Case Kind
-    Case COPYERR_READ
+    Case COPYERR_READ, COPYERR_VERIFY
       CopyAnswersFor = (AnswerBit(COPYANSWER_RETRY) Or AnswerBit(COPYANSWER_IGNORE) Or AnswerBit(COPYANSWER_SKIPFILE) Or AnswerBit(COPYANSWER_CANCELJOB))
     Case COPYERR_TIMESTAMPS, COPYERR_ATTRIBUTES, COPYERR_DELETE
       CopyAnswersFor = (AnswerBit(COPYANSWER_RETRY) Or AnswerBit(COPYANSWER_IGNORE) Or AnswerBit(COPYANSWER_CANCELJOB))
@@ -193,7 +220,10 @@ End Function
 'drive has no room for the temporary file beside the old target, the old target is deleted first and the
 'copy is written as a new file (DeleteOld, T5.5). A new target is written directly (there is nothing to
 'protect).
-Public Function CopyOneFile(Source As String, Target As String, Client As ICopyClient, ByVal ResetAttributes As Boolean, Result As COPY_RESULT) As Long
+'Verify (T6.3): every file goes through the own engine, which takes a checksum of each piece of the source as
+'it reads it; the finished copy is then read back and compared (CheckCopy), before it replaces an old target.
+'The source is still read only once.
+Public Function CopyOneFile(Source As String, Target As String, Client As ICopyClient, ByVal ResetAttributes As Boolean, Result As COPY_RESULT, Optional ByVal Verify As Boolean = False) As Long
   Dim src As String, dst As String, tmp As String, info As CP_FILEDATA, old As CP_FILEDATA, st As Long, a As Long
   Dim hadOld As Boolean
   Result.Status = COPYRESULT_DONE
@@ -203,6 +233,8 @@ Public Function CopyOneFile(Source As String, Target As String, Client As ICopyC
   Result.Lost = 0
   Result.Errors = 0
   Result.KeptOld = False
+  Result.Verified = False
+  Result.VerifyFailed = False
   src = LongPath(Source)
   dst = LongPath(Target)
   'The source's attributes, times and size, without opening it.
@@ -234,14 +266,32 @@ Public Function CopyOneFile(Source As String, Target As String, Client As ICopyC
     PrepareTarget dst
   End If
   st = -1
-  If Result.Size < SMALL_FILE_RAW Then st = CopyWithWindows(src, tmp, Client, Result)
-  If st = -1 Then st = CopyOwn(src, tmp, Source, Target, Client, Result)
+  If (Result.Size < SMALL_FILE_RAW) And (Verify = False) Then st = CopyWithWindows(src, tmp, Client, Result)
+  Do
+    If st = -1 Then
+      Result.Lost = 0
+      st = CopyOwn(src, tmp, Source, Target, Client, Result, Verify)
+    End If
+    If Verify And ((st = COPYRESULT_DONE) Or (st = COPYRESULT_CUTOFF)) Then
+      'The copy read back; -1: Retry (copy it again).
+      st = CheckCopy(tmp, Target, Client, Result, st)
+      If st <> -1 Then Exit Do
+    Else
+      Exit Do
+    End If
+  Loop
   If tmp <> dst Then
     If (st = COPYRESULT_DONE) Or (st = COPYRESULT_CUTOFF) Then st = ReplaceTarget(tmp, dst, Target, info, old, Client, (st = COPYRESULT_CUTOFF), Result, st)
   End If
   If ((st = COPYRESULT_DONE) Or (st = COPYRESULT_CUTOFF)) And (Result.KeptOld = False) Then st = FinishFile(dst, Target, info, Client, ResetAttributes, (st = COPYRESULT_CUTOFF), Result, st)
   CopyOneFile = EndFile(Result, st)
 End Function
+
+'Test programs only: which CRC-32 the verify uses (1 = ntdll's RtlComputeCrc32, 2 = CrcOwn), to check that
+'both give the same sums. 0 = decide by itself (the normal case).
+Public Sub CopySetCrcWay(ByVal Way As Long)
+  m_CrcWay = Way
+End Sub
 
 'Frees the copy buffer (when the worker ends).
 Public Sub CopyCleanup()
@@ -288,7 +338,7 @@ End Function
 'created) and read on from where it stopped. A write handle that no longer works is replaced by a new
 'target file, written again from the start: what went through the old handle may never have reached the
 'disk. That file is always one of this copy (new, temporary, or an old target already overwritten in place).
-Private Function CopyOwn(src As String, dst As String, Source As String, Target As String, Client As ICopyClient, Result As COPY_RESULT) As Long
+Private Function CopyOwn(src As String, dst As String, Source As String, Target As String, Client As ICopyClient, Result As COPY_RESULT, ByVal Verify As Boolean) As Long
   Dim hs As Long, hd As Long, srcRaw As Boolean, dstRaw As Boolean, e As Long, a As Long, st As Long
   Dim done As Currency, got As Long, wlen As Long, written As Long, ok As Long, cut As Boolean, again As Boolean
   hs = INVALID_HANDLE_VALUE
@@ -301,6 +351,7 @@ Private Function CopyOwn(src As String, dst As String, Source As String, Target 
   End If
   srcRaw = CanUnbuffer(Source)
   dstRaw = CanUnbuffer(Target)
+  If Verify Then StartPieces Result.Size
   Do
     hs = OpenSource(src, srcRaw)
     If hs <> INVALID_HANDLE_VALUE Then Exit Do
@@ -382,10 +433,14 @@ Private Function CopyOwn(src As String, dst As String, Source As String, Target 
           End If
         End If
       Loop
-      If again = False Then done = (done + (CCur(got) / 10000@))
+      If again = False Then
+        If Verify Then AddCrc m_SrcCrc, done, got
+        done = (done + (CCur(got) / 10000@))
+      End If
     End If
     If again Then
       done = 0
+      If Verify Then StartPieces Result.Size
     Else
       If cut Then
         st = COPYRESULT_CUTOFF
@@ -449,6 +504,228 @@ Private Function ReadPieces(ByVal h As Long, ByVal Offset As Currency, Cut As Bo
     End If
   Next
   ReadPieces = BLOCK_SIZE
+End Function
+
+'--- Verify after copy (T6.3) ---
+
+'Splits a file of Size (raw) into pieces for the checksums: at least MIN_PIECE bytes each, a power of two, at
+'most MAX_PIECES of them. The map shows nothing checked yet.
+Private Sub StartPieces(ByVal Size As Currency)
+  Dim b As Double, n As Long
+  b = CDbl(Size * 10000@)
+  m_PieceSize = MIN_PIECE
+  Do While (b / m_PieceSize) > MAX_PIECES
+    m_PieceSize = (m_PieceSize * 2#)
+  Loop
+  n = CLng(Int((b + (m_PieceSize - 1#)) / m_PieceSize))
+  CopyMapActive = False
+  CopyMapPieces = n
+  If n < 1 Then n = 1
+  ReDim m_SrcCrc(0 To (n - 1))
+  ReDim m_DstCrc(0 To (n - 1))
+  ReDim CopyMapState(0 To (n - 1))
+End Sub
+
+'Adds Length bytes of the buffer (data of the file from Offset, raw) to the checksums of their pieces. Bytes
+'beyond the pieces (a source that grew while it was copied) have none. A raw Currency becomes bytes as
+'CDbl(x * 10000@), which is exact; CDbl(x) * 10000# is not (12 MB became 12582911.999...).
+Private Sub AddCrc(Crc() As Long, ByVal Offset As Currency, ByVal Length As Long)
+  Dim pos As Double, p As Long, within As Double, n As Long, used As Long
+  pos = CDbl(Offset * 10000@)
+  Do While used < Length
+    p = CLng(Int(pos / m_PieceSize))
+    If p >= CopyMapPieces Then Exit Do
+    within = (pos - (CDbl(p) * m_PieceSize))
+    If (m_PieceSize - within) < CDbl(Length - used) Then n = CLng(m_PieceSize - within) Else n = (Length - used)
+    If n < 1 Then Exit Do     'never (positions are whole bytes: Currency * 10000@ is exact); never loop
+    Crc(p) = CrcOf(Crc(p), (m_Buffer + used), n)
+    used = (used + n)
+    pos = (pos + n)
+  Loop
+End Sub
+
+'CRC-32 (the one of ZIP) of Length bytes at Address, going on from Crc. ntdll's RtlComputeCrc32 where it is
+'there; else the same sum computed here (CrcOwn).
+Private Function CrcOf(ByVal Crc As Long, ByVal Address As Long, ByVal Length As Long) As Long
+  Dim h As Long
+  If m_CrcWay = 0 Then
+    h = CP_GetModuleHandleW(StrPtr("ntdll.dll"))
+    If h <> 0 Then
+      If CP_GetProcAddress(h, "RtlComputeCrc32") <> 0 Then m_CrcWay = 1
+    End If
+    If m_CrcWay = 0 Then m_CrcWay = 2
+  End If
+  If m_CrcWay = 1 Then
+    CrcOf = CP_RtlComputeCrc32(Crc, Address, Length)
+  Else
+    CrcOf = CrcOwn(Crc, Address, Length)
+  End If
+End Function
+
+'CRC-32 (polynomial EDB88320, the same result as RtlComputeCrc32) without ntdll.
+Private Function CrcOwn(ByVal Crc As Long, ByVal Address As Long, ByVal Length As Long) As Long
+  Dim i As Long, j As Long, c As Long
+  If m_CrcTable(1) = 0 Then
+    For i = 0 To 255
+      c = i
+      For j = 1 To 8
+        If (c And 1) <> 0 Then
+          c = (((c And &HFFFFFFFE) \ 2) And &H7FFFFFFF) Xor &HEDB88320
+        Else
+          c = (((c And &HFFFFFFFE) \ 2) And &H7FFFFFFF)
+        End If
+      Next
+      m_CrcTable(i) = c
+    Next
+  End If
+  If Length <= 0 Then
+    CrcOwn = Crc
+    Exit Function
+  End If
+  ReDim m_CrcBytes(0 To (Length - 1))
+  CP_CopyMemory m_CrcBytes(0), Address, Length
+  c = Not Crc
+  For i = 0 To (Length - 1)
+    c = ((((c And &HFFFFFF00) \ &H100&) And &HFFFFFF) Xor m_CrcTable((c Xor m_CrcBytes(i)) And &HFF&))
+  Next
+  CrcOwn = Not c
+End Function
+
+'After the copy (Status: done or cut off): reads the written file (dst: the target or its temporary file) back
+'and compares it with the source's checksums. The same: Status (Result.Verified). Else the client is asked
+'(COPYERR_VERIFY, at the first piece that differs): Retry returns -1 (copy the file again), Ignore keeps the
+'copy (Result.VerifyFailed), Skip file and Cancel job remove it. Stop during the verify removes it too.
+Private Function CheckCopy(dst As String, Target As String, Client As ICopyClient, Result As COPY_RESULT, ByVal Status As Long) As Long
+  Dim r As Long, badAt As Currency, e As Long, a As Long
+  r = VerifyCopy(dst, Target, Result.Copied, Client, badAt, e)
+  'The map stays on while the question is open; it goes when this file is done with.
+  If r = 0 Then
+    Result.Verified = True
+    CopyMapActive = False
+    CheckCopy = Status
+    Exit Function
+  End If
+  If r = 2 Then
+    CopyMapActive = False
+    ClearFile dst
+    Result.Copied = 0
+    CheckCopy = COPYRESULT_STOPPED
+    Exit Function
+  End If
+  a = Ask(Client, COPYERR_VERIFY, Target, badAt, e, Result)
+  CopyMapActive = False
+  Select Case a
+    Case COPYANSWER_RETRY
+      CheckCopy = -1
+    Case COPYANSWER_IGNORE
+      Result.VerifyFailed = True
+      CheckCopy = Status
+    Case Else
+      ClearFile dst
+      Result.Copied = 0
+      CheckCopy = AnswerStatus(a)
+  End Select
+End Function
+
+'Reads Length bytes (raw) of the written file back (unbuffered where the volume allows it, so they come from
+'the disk, not from the cache) and compares each piece's checksum with the source's. Fills CopyMapState as it
+'goes and tells the client (VerifyProgress). A block that can't be read counts as different, and the next one
+'is read (it never stops at a bad spot). Returns 0 = the same, 1 = differs (BadAt: where the first bad piece
+'starts, raw; WinError: the read error, 0 = the data differs), 2 = stopped by the client.
+Private Function VerifyCopy(dst As String, Target As String, ByVal Length As Currency, Client As ICopyClient, BadAt As Currency, WinError As Long) As Long
+  Dim h As Long, raw As Boolean, total As Double, pos As Double, got As Long, ok As Long, n As Long
+  Dim p As Long, nextP As Long, lastP As Long, i As Long, bad As Boolean, ends As Double, e As Long
+  BadAt = 0
+  WinError = 0
+  total = CDbl(Length * 10000@)
+  If total > (CDbl(CopyMapPieces) * m_PieceSize) Then total = (CDbl(CopyMapPieces) * m_PieceSize)
+  'Pieces past the copied length (a cut-off copy) are not checked.
+  lastP = (CLng(Int((total + (m_PieceSize - 1#)) / m_PieceSize)) - 1)
+  For i = 0 To (CopyMapPieces - 1)
+    m_DstCrc(i) = 0
+    CopyMapState(i) = 0
+  Next
+  CopyMapActive = True
+  If Client.VerifyProgress(0) = False Then
+    VerifyCopy = 2
+    GoTo EndVerify
+  End If
+  If total <= 0 Then GoTo EndVerify
+  raw = CanUnbuffer(Target)
+  h = OpenForVerify(dst, raw)
+  If h = INVALID_HANDLE_VALUE Then
+    WinError = Err.LastDllError
+    For i = 0 To lastP
+      CopyMapState(i) = 2
+    Next
+    VerifyCopy = 1
+    GoTo EndVerify
+  End If
+  nextP = 0
+  pos = 0
+  Do While pos < total
+    got = 0
+    ok = 0
+    If SeekTo(h, CCur(pos / 10000#)) Then ok = CP_ReadFile(h, m_Buffer, BLOCK_SIZE, got, 0)
+    If ok = 0 Then e = Err.LastDllError
+    If (total - pos) < CDbl(BLOCK_SIZE) Then n = CLng(total - pos) Else n = BLOCK_SIZE
+    If (ok <> 0) And (got < n) Then
+      'Shorter than it was written: the rest of the block is missing.
+      e = 38   'ERROR_HANDLE_EOF
+      ok = 0
+    End If
+    If ok = 0 Then
+      'This block is bad: every piece it touches differs.
+      If WinError = 0 Then WinError = e
+      p = CLng(Int(pos / m_PieceSize))
+      ends = (pos + n)
+      Do While (p <= lastP)
+        If (CDbl(p) * m_PieceSize) >= ends Then Exit Do
+        CopyMapState(p) = 2
+        p = (p + 1)
+      Loop
+    Else
+      AddCrc m_DstCrc, CCur(pos / 10000#), n
+    End If
+    pos = (pos + n)
+    'The pieces that are complete now.
+    Do While nextP <= lastP
+      ends = ((CDbl(nextP) + 1#) * m_PieceSize)
+      If ends > total Then ends = total
+      If ends > pos Then Exit Do
+      If CopyMapState(nextP) <> 2 Then
+        If m_DstCrc(nextP) = m_SrcCrc(nextP) Then CopyMapState(nextP) = 1 Else CopyMapState(nextP) = 2
+      End If
+      If (CopyMapState(nextP) = 2) And (bad = False) Then
+        bad = True
+        BadAt = CCur((CDbl(nextP) * m_PieceSize) / 10000#)
+      End If
+      nextP = (nextP + 1)
+    Loop
+    If Client.VerifyProgress(CCur(pos / 10000#)) = False Then
+      Call CP_CloseHandle(h)
+      VerifyCopy = 2
+      GoTo EndVerify
+    End If
+  Loop
+  Call CP_CloseHandle(h)
+  If bad Then VerifyCopy = 1 Else WinError = 0
+
+EndVerify:
+End Function
+
+'Opens a written file for reading it back: shared for everything, unbuffered where the volume allows it (Raw).
+Private Function OpenForVerify(dst As String, Raw As Boolean) As Long
+  Dim h As Long
+  If Raw Then
+    h = CP_CreateFileW(StrPtr(dst), GENERIC_READ, FILE_SHARE_ALL, 0, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, 0)
+    If (h <> INVALID_HANDLE_VALUE) Or (Err.LastDllError <> ERROR_INVALID_PARAMETER) Then
+      OpenForVerify = h
+      Exit Function
+    End If
+    Raw = False
+  End If
+  OpenForVerify = CP_CreateFileW(StrPtr(dst), GENERIC_READ, FILE_SHARE_ALL, 0, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, 0)
 End Function
 
 '--- Helpers ---
