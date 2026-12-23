@@ -1815,7 +1815,7 @@ Private Function SourceText(ByVal Src As Long, ByVal Column As Long) As String
           SourceText = "counting..."
         End If
       Case COL_OPTIONS
-        SourceText = OptionLetters(.Src)
+        SourceText = OptionLetters(.Src, .IsFolder)
       Case COL_TARGET
         SourceText = .Src.Target
     End Select
@@ -1823,10 +1823,10 @@ Private Function SourceText(ByVal Src As Long, ByVal Column As Long) As String
 End Function
 
 'The options in short (lblFlagsNote): S subfolders, O overwrite, N only missing or newer, R reset
-'attributes, I ignore errors, D delete source, E even after errors, V verify after copy.
-Private Function OptionLetters(s As JOB_SOURCE) As String
+'attributes, I ignore errors, D delete source, E even after errors, V verify after copy. S only for a folder.
+Private Function OptionLetters(s As JOB_SOURCE, ByVal IsFolder As Boolean) As String
   Dim t As String
-  If s.Subfolders Then t = (t & " S")
+  If s.Subfolders And IsFolder Then t = (t & " S")
   If s.Overwrite Then t = (t & " O")
   If s.OnlyNewer Then t = (t & " N")
   If s.ResetAttributes Then t = (t & " R")
@@ -1940,9 +1940,10 @@ End Sub
 'Shows the selected sources' options; the frame's title says how many are selected. With several selected
 '(idea 2, T6.1), an option that differs between them is grey ("mixed": each keeps its own until the box is
 'clicked) and differing targets show TARGET_MIXED. Nothing selected, or the job runs: the source options
-'can't be changed.
+'can't be changed. "Include subfolders" is only for folders: a file counts as off (folders with it on and
+'files selected = grey), and it is disabled when only files are selected; a click changes only the folders.
 Private Sub LoadOptions()
-  Dim n As Long, r As Long, ok As Boolean, k As Long, i As Long, t As String
+  Dim n As Long, r As Long, ok As Boolean, k As Long, i As Long, t As String, nFolders As Long
   Dim cnt(1 To OPTION_COUNT) As Long
   If m_Selected > 0 Then n = lvSources.SelectedCount
   Select Case n
@@ -1959,8 +1960,11 @@ Private Sub LoadOptions()
     Do While r >= 0
       i = m_Order(r)
       If m_Jobs(m_Selected).Sources(i).Src.Target <> t Then m_TargetMixed = True
+      If m_Jobs(m_Selected).Sources(i).IsFolder Then nFolders = (nFolders + 1)
       For k = 1 To OPTION_COUNT
-        If OptionValue(m_Jobs(m_Selected).Sources(i).Src, k) Then cnt(k) = (cnt(k) + 1)
+        If (k <> OPTION_SUBFOLDERS) Or m_Jobs(m_Selected).Sources(i).IsFolder Then
+          If OptionValue(m_Jobs(m_Selected).Sources(i).Src, k) Then cnt(k) = (cnt(k) + 1)
+        End If
       Next
       r = lvSources.NextSelected(r)
     Loop
@@ -1990,6 +1994,8 @@ Private Sub LoadOptions()
   For k = 1 To OPTION_COUNT
     If k = OPTION_DELERRORS Then
       SetEnabled OptionBox(k), (ok And (chkDelete.Value = vbChecked))
+    ElseIf k = OPTION_SUBFOLDERS Then
+      SetEnabled OptionBox(k), (ok And (nFolders > 0))
     Else
       SetEnabled OptionBox(k), ok
     End If
@@ -2054,7 +2060,7 @@ Private Sub ApplyOption(ByVal Which As Long)
         Case 1: .Src.Target = Trim$(txtTarget.Text)
         Case 2
           v = (chkSubfolders.Value = vbChecked)
-          If .Src.Subfolders <> v Then
+          If .IsFolder And (.Src.Subfolders <> v) Then   'only for folders: a file keeps its own
             .Src.Subfolders = v
             If .IsFolder Then
               .Counted = False

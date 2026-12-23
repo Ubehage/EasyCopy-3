@@ -54,6 +54,9 @@ Option Explicit
 '  - Single or multiple selection (MultiSelect) as Windows' list view: click, Ctrl+click, Shift+click,
 '    arrow keys, Page Up/Down, Home, End (with Shift: a range, with Ctrl: only the focus moves),
 '    Ctrl+Space, Ctrl+A. SelectionChanged after each change made by the user.
+'  - A selection rectangle (MultiSelect): a drag that starts on an empty place (below the last row, or to
+'    the right of the last column) selects every row it touches; with Ctrl it turns them over, with Shift
+'    it adds them. The list scrolls while the cursor is beyond its edge.
 '  - ItemDblClick, ItemRightClick (a right click on an unselected row selects it first), KeyDown for the
 '    keys the list does not use (Delete, Enter, ...).
 '  - Text is Unicode (DrawTextW) and cut with "..." (in the middle for a column of paths: PathColumn).
@@ -90,6 +93,10 @@ Private Const MODE_NONE As Long = 0
 Private Const MODE_HEADER As Long = 1      'a column header is pressed
 Private Const MODE_RESIZE As Long = 2      'a column's edge is dragged
 Private Const MODE_RIGHT As Long = 3       'the right button is down on the rows
+Private Const MODE_MARQUEE As Long = 4     'the left button is down on an empty place: a selection rectangle
+
+Private Const MARQUEE_ALPHA As Long = 48   'the rectangle's fill: green, 48 of 255 over the rows
+Private Const SCROLL_MS As Long = 60       'while the cursor is beyond the list's edge: a scroll step this often
 
 Private Const DT_RIGHT As Long = &H2
 Private Const DT_VCENTER As Long = &H4
@@ -103,6 +110,8 @@ Private Const VK_SHIFT As Long = &H10
 Private Const VK_CONTROL As Long = &H11
 Private Const SM_CXDOUBLECLK As Long = 36
 Private Const SM_CYDOUBLECLK As Long = 37
+Private Const SM_CXDRAG As Long = 68
+Private Const SM_CYDRAG As Long = 69
 
 Private Const PROPNAME_MULTISELECT As String = "MultiSelect"
 Private Const PROPNAME_EMPTYTEXT As String = "EmptyText"
@@ -133,6 +142,13 @@ Private Declare Function LV_ClientToScreen Lib "user32" Alias "ClientToScreen" (
 Private Declare Function LV_GetTickCount Lib "kernel32" Alias "GetTickCount" () As Long
 Private Declare Function LV_GetDoubleClickTime Lib "user32" Alias "GetDoubleClickTime" () As Long
 Private Declare Function LV_GetSystemMetrics Lib "user32" Alias "GetSystemMetrics" (ByVal nIndex As Long) As Long
+Private Declare Function LV_CreateCompatibleDC Lib "gdi32" Alias "CreateCompatibleDC" (ByVal hDC As Long) As Long
+Private Declare Function LV_CreateCompatibleBitmap Lib "gdi32" Alias "CreateCompatibleBitmap" (ByVal hDC As Long, ByVal nWidth As Long, ByVal nHeight As Long) As Long
+Private Declare Function LV_DeleteDC Lib "gdi32" Alias "DeleteDC" (ByVal hDC As Long) As Long
+Private Declare Function LV_DeleteObject Lib "gdi32" Alias "DeleteObject" (ByVal hObject As Long) As Long
+Private Declare Function LV_SetPixelV Lib "gdi32" Alias "SetPixelV" (ByVal hDC As Long, ByVal X As Long, ByVal Y As Long, ByVal crColor As Long) As Long
+'BlendFunction is a BLENDFUNCTION in a Long: the constant alpha in the third byte.
+Private Declare Function LV_AlphaBlend Lib "msimg32" Alias "AlphaBlend" (ByVal hdcDest As Long, ByVal xDest As Long, ByVal yDest As Long, ByVal wDest As Long, ByVal hDest As Long, ByVal hdcSrc As Long, ByVal xSrc As Long, ByVal ySrc As Long, ByVal wSrc As Long, ByVal hSrc As Long, ByVal BlendFunction As Long) As Long
 
 Dim m_Buffer As DRAW_BUFFER
 Dim m_MouseModule As Boolean
@@ -172,6 +188,19 @@ Dim m_LastClickRow As Long
 Dim m_LastClickX As Long
 Dim m_LastClickY As Long
 Dim m_Updating As Boolean      'Layout is setting the scroll bars: their events are ignored
+
+'The selection rectangle (MODE_MARQUEE). Its corners are in list pixels: X from the first column's left
+'edge, Y from the first row's top, so they stay put when the list scrolls.
+Dim m_MqOn As Boolean          'the cursor has moved far enough: the rectangle is shown
+Dim m_MqDownX As Long          'where the button went down (client pixels)
+Dim m_MqDownY As Long
+Dim m_MqX0 As Long             'the corner where it started
+Dim m_MqY0 As Long
+Dim m_MqX1 As Long             'the corner at the cursor
+Dim m_MqY1 As Long
+Dim m_MqToggle As Boolean      'Ctrl: the rows it touches are turned over
+Dim m_Sel0() As Byte           'the selection when it started
+Dim m_MqScrollTime As Long     'the last scroll step (GetTickCount)
 
 'The layout in pixels (Layout). Right and Bottom are exclusive.
 Dim m_W As Long
@@ -520,6 +549,7 @@ Public Sub Refresh()
   Layout
   DrawClear m_Buffer, COLOR_BACKGROUND
   DrawRows
+  If m_MqOn Then DrawMarquee
   DrawHeader
   If m_ShowV And m_ShowH Then FillPx m_ListRight, m_ListBottom, ((m_W - 2)), ((m_H - 2)), COLOR_CONTROLS
   If m_ShowV Then FillPx m_ListRight, 1, (m_W - 2), (m_ListTop - 1), COLOR_CONTROLS
@@ -613,6 +643,41 @@ Private Sub DrawRows()
       DrawFrame m_Buffer, (m_ListLeft * Screen.TwipsPerPixelX), (y * Screen.TwipsPerPixelY), ((m_ListRight - 1) * Screen.TwipsPerPixelX), (y2 * Screen.TwipsPerPixelY), COLOR_OUTLINE_LIGHT
     End If
   Next
+  Call LV_SelectClipRgn(m_Buffer.hDC, 0)
+End Sub
+
+'The selection rectangle: a faint green fill over the rows and a green frame, cut at the list's edges.
+Private Sub DrawMarquee()
+  Dim x1 As Long, y1 As Long, x2 As Long, y2 As Long, fx1 As Long, fy1 As Long, fx2 As Long, fy2 As Long
+  Dim hSrc As Long, hBmp As Long, hOld As Long
+  'Client pixels, inclusive.
+  x1 = ((m_ListLeft - m_ScrollX) + IIf(m_MqX0 < m_MqX1, m_MqX0, m_MqX1))
+  x2 = ((m_ListLeft - m_ScrollX) + IIf(m_MqX0 < m_MqX1, m_MqX1, m_MqX0))
+  y1 = ((m_ListTop - (m_Top * ROW_HEIGHT)) + IIf(m_MqY0 < m_MqY1, m_MqY0, m_MqY1))
+  y2 = ((m_ListTop - (m_Top * ROW_HEIGHT)) + IIf(m_MqY0 < m_MqY1, m_MqY1, m_MqY0))
+  fx1 = x1
+  fy1 = y1
+  fx2 = x2
+  fy2 = y2
+  If fx1 < m_ListLeft Then fx1 = m_ListLeft
+  If fy1 < m_ListTop Then fy1 = m_ListTop
+  If fx2 > (m_ListRight - 1) Then fx2 = (m_ListRight - 1)
+  If fy2 > (m_ListBottom - 1) Then fy2 = (m_ListBottom - 1)
+  If (fx2 < fx1) Or (fy2 < fy1) Then Exit Sub
+  hSrc = LV_CreateCompatibleDC(m_Buffer.hDC)
+  If hSrc <> 0 Then
+    hBmp = LV_CreateCompatibleBitmap(m_Buffer.hDC, 1, 1)
+    If hBmp <> 0 Then
+      hOld = LV_SelectObject(hSrc, hBmp)
+      Call LV_SetPixelV(hSrc, 0, 0, COLOR_GREEN)
+      Call LV_AlphaBlend(m_Buffer.hDC, fx1, fy1, ((fx2 - fx1) + 1), ((fy2 - fy1) + 1), hSrc, 0, 0, 1, 1, (MARQUEE_ALPHA * &H10000))
+      Call LV_SelectObject(hSrc, hOld)
+      Call LV_DeleteObject(hBmp)
+    End If
+    Call LV_DeleteDC(hSrc)
+  End If
+  Call LV_IntersectClipRect(m_Buffer.hDC, m_ListLeft, m_ListTop, m_ListRight, m_ListBottom)
+  DrawFrame m_Buffer, (x1 * Screen.TwipsPerPixelX), (y1 * Screen.TwipsPerPixelY), (x2 * Screen.TwipsPerPixelX), (y2 * Screen.TwipsPerPixelY), COLOR_GREEN
   Call LV_SelectClipRgn(m_Buffer.hDC, 0)
 End Sub
 
@@ -753,8 +818,15 @@ Private Sub HandleDown(ByVal MouseButton As MouseClientButton, ByVal X As Long, 
   End If
   If InRows(X, Y) = False Then Exit Sub
   r = RowAt(Y)
+  If (MouseButton = mcbLeft) And (r >= 0) And (((X - m_ListLeft) + m_ScrollX) >= m_TotalWidth) Then r = -1   'right of the last column: an empty place
+  If (MouseButton = mcbLeft) And (r < 0) Then
+    m_LastClickRow = -1
+    ClickRow -1, KeyIsDown(VK_SHIFT), KeyIsDown(VK_CONTROL)
+    If m_MultiSelect And (m_RowCount > 0) Then StartMarquee X, Y
+    Exit Sub
+  End If
   If MouseButton = mcbLeft Then
-    dbl = ((r >= 0) And (r = m_LastClickRow) And (TicksSince(m_LastClickTime) <= LV_GetDoubleClickTime()))
+    dbl =((r >= 0) And (r = m_LastClickRow) And (TicksSince(m_LastClickTime) <= LV_GetDoubleClickTime()))
     If dbl Then dbl = ((Abs(X - m_LastClickX) <= LV_GetSystemMetrics(SM_CXDOUBLECLK)) And (Abs(Y - m_LastClickY) <= LV_GetSystemMetrics(SM_CYDOUBLECLK)))
     ClickRow r, KeyIsDown(VK_SHIFT), KeyIsDown(VK_CONTROL)
     If dbl Then
@@ -814,8 +886,110 @@ Private Sub ClickRow(ByVal Row As Long, ByVal ShiftDown As Boolean, ByVal CtrlDo
   RaiseEvent SelectionChanged
 End Sub
 
+'--- The selection rectangle ---
+
+'The left button went down on an empty place (X, Y: client pixels). The rectangle shows once the cursor
+'has moved as far as Windows' drag distance; a plain click has already cleared the selection (ClickRow).
+Private Sub StartMarquee(ByVal X As Long, ByVal Y As Long)
+  m_Mode = MODE_MARQUEE
+  m_MqOn = False
+  m_MqDownX = X
+  m_MqDownY = Y
+  m_MqToggle = KeyIsDown(VK_CONTROL)
+  m_MqX0 = ((ClampX(X) - m_ListLeft) + m_ScrollX)
+  m_MqY0 = ((ClampY(Y) - m_ListTop) + (m_Top * ROW_HEIGHT))
+  m_MqX1 = m_MqX0
+  m_MqY1 = m_MqY0
+  m_Sel0 = m_Sel
+  m_MqScrollTime = LV_GetTickCount()
+  tmrTrack.Enabled = True
+End Sub
+
+Private Function ClampX(ByVal X As Long) As Long
+  If X < m_ListLeft Then X = m_ListLeft
+  If X > (m_ListRight - 1) Then X = (m_ListRight - 1)
+  ClampX = X
+End Function
+
+Private Function ClampY(ByVal Y As Long) As Long
+  If Y < m_ListTop Then Y = m_ListTop
+  If Y > (m_ListBottom - 1) Then Y = (m_ListBottom - 1)
+  ClampY = Y
+End Function
+
+'Follows the cursor (read directly: modMouse reports no moves outside the control), scrolls while it is
+'beyond the list's edge, and selects the rows the rectangle touches.
+Private Sub TrackMarquee(ByVal MayScroll As Boolean)
+  Dim p As LV_POINT, d As Long, changed As Boolean
+  Call LV_GetCursorPos(p)
+  Call LV_ScreenToClient(UserControl.hWnd, p)
+  Layout
+  If m_MqOn = False Then
+    If (Abs(p.X - m_MqDownX) <= LV_GetSystemMetrics(SM_CXDRAG)) And (Abs(p.Y - m_MqDownY) <= LV_GetSystemMetrics(SM_CYDRAG)) Then Exit Sub
+    m_MqOn = True
+    m_HotRow = -1
+  End If
+  If MayScroll And (TicksSince(m_MqScrollTime) >= SCROLL_MS) Then
+    'Further beyond the edge: faster.
+    If p.Y < m_ListTop Then
+      d = (1 + ((m_ListTop - p.Y) \ ROW_HEIGHT))
+      m_Top = (m_Top - d)
+    ElseIf p.Y >= m_ListBottom Then
+      d = (1 + ((p.Y - m_ListBottom) \ ROW_HEIGHT))
+      m_Top = (m_Top + d)
+    End If
+    If p.X < m_ListLeft Then
+      m_ScrollX = (m_ScrollX - (20 + (m_ListLeft - p.X)))
+    ElseIf p.X >= m_ListRight Then
+      m_ScrollX = (m_ScrollX + (20 + (p.X - m_ListRight)))
+    End If
+    m_MqScrollTime = LV_GetTickCount()
+    Layout
+  End If
+  m_MqX1 = ((ClampX(p.X) - m_ListLeft) + m_ScrollX)
+  m_MqY1 = ((ClampY(p.Y) - m_ListTop) + (m_Top * ROW_HEIGHT))
+  changed = MarqueeSelect()
+  Refresh
+  If changed Then RaiseEvent SelectionChanged
+End Sub
+
+'The selection: as it was when the drag started, with the rows the rectangle touches selected (Ctrl:
+'turned over). A row counts when the rectangle reaches into its height and its columns. True when the
+'selection changed.
+Private Function MarqueeSelect() As Boolean
+  Dim i As Long, r1 As Long, r2 As Long, b As Byte, v As Byte, n0 As Long
+  r1 = (IIf(m_MqY0 < m_MqY1, m_MqY0, m_MqY1) \ ROW_HEIGHT)
+  r2 = (IIf(m_MqY0 < m_MqY1, m_MqY1, m_MqY0) \ ROW_HEIGHT)
+  If IIf(m_MqX0 < m_MqX1, m_MqX0, m_MqX1) >= m_TotalWidth Then r2 = -1   'only right of the columns: no row
+  n0 = (UBound(m_Sel0) + 1)
+  For i = 0 To (m_RowCount - 1)
+    b = 0
+    If i < n0 Then b = m_Sel0(i)
+    v = b
+    If (i >= r1) And (i <= r2) Then
+      If m_MqToggle Then v = (1 - b) Else v = 1
+    End If
+    If m_Sel(i) <> v Then
+      m_Sel(i) = v
+      If v <> 0 Then m_SelCount = (m_SelCount + 1) Else m_SelCount = (m_SelCount - 1)
+      MarqueeSelect = True
+    End If
+  Next
+End Function
+
+Private Sub EndMarquee()
+  If m_MqOn Then TrackMarquee False
+  m_MqOn = False
+  Erase m_Sel0
+  Refresh
+End Sub
+
 Private Sub HandleMove(ByVal X As Long, ByVal Y As Long)
   Dim r As Long, c As Long, changed As Boolean, ptr As Integer
+  If m_Mode = MODE_MARQUEE Then
+    TrackMarquee True
+    Exit Sub
+  End If
   If m_Mode = MODE_RESIZE Then
     ResizeTo CursorX()
     Exit Sub
@@ -863,6 +1037,8 @@ Private Sub HandleUp(ByVal MouseButton As MouseClientButton, ByVal X As Long, By
       UserControl.MousePointer = vbDefault
       Refresh
       RaiseEvent ColumnResized(m_ResizeCol)
+    Case MODE_MARQUEE
+      EndMarquee
     Case MODE_HEADER
       Refresh
       If InHeader(X, Y) And (ColumnAt(X) = m_PressCol) Then RaiseEvent ColumnClick(m_PressCol)
@@ -885,8 +1061,12 @@ Private Function CursorX() As Long
   CursorX = p.X
 End Function
 
-'While a column's edge is dragged.
+'While a column's edge or the selection rectangle is dragged.
 Private Sub tmrTrack_Timer()
+  If m_Mode = MODE_MARQUEE Then
+    TrackMarquee True
+    Exit Sub
+  End If
   If m_Mode <> MODE_RESIZE Then
     tmrTrack.Enabled = False
     Exit Sub
@@ -898,7 +1078,7 @@ Private Sub IMouseClient_MouseEnter()
 End Sub
 
 Private Sub IMouseClient_MouseExit()
-  If m_Mode = MODE_RESIZE Then Exit Sub
+  If (m_Mode = MODE_RESIZE) Or (m_Mode = MODE_MARQUEE) Then Exit Sub
   If UserControl.MousePointer <> vbDefault Then UserControl.MousePointer = vbDefault
   If (m_HotRow <> -1) Or (m_HotCol <> -1) Then
     m_HotRow = -1
