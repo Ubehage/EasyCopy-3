@@ -304,7 +304,10 @@ Private Sub OnMouseLeave(ByVal hWnd As Long)
   Dim i As Long
   i = FindEntry(hWnd)
   If (m_Entries(i).LeftDown = True Or m_Entries(i).RightDown = True) Then Exit Sub 'Captured: moves decide.
-  CheckHoverNow hWnd
+  'Not tracked again from here: over a child of the control (a list's scroll bar), or before Windows has
+  'noticed that the cursor is on the control, tracking answers at once with the next WM_MOUSELEAVE, an
+  'endless loop that takes a whole CPU core. The timer tracks again.
+  CheckHoverNow hWnd, False
 End Sub
 
 'A press that ends without a button-up message (capture taken by another window, WM_CANCELMODE, ...):
@@ -341,14 +344,14 @@ Private Sub CancelAll(ByVal hWnd As Long)
 End Sub
 
 'Reports MouseExit if the cursor is no longer in the visible area; keeps the leave tracking armed otherwise.
-Private Sub CheckHoverNow(ByVal hWnd As Long)
+Private Sub CheckHoverNow(ByVal hWnd As Long, Optional ByVal TrackAgain As Boolean = True)
   Dim i As Long, p As MM_POINT
   i = FindEntry(hWnd)
   If i < 0 Then Exit Sub
   If m_Entries(i).Hovering = False Then Exit Sub
   If MM_GetCursorPos(p) <> 0 Then
     If IsVisibleAtScreen(hWnd, p.X, p.Y) = True Then
-      StartLeaveTracking hWnd
+      If TrackAgain Then StartLeaveTracking hWnd
       Exit Sub
     End If
   End If

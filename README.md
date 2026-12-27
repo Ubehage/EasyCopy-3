@@ -1,4 +1,4 @@
-# EasyCopy 3 (v3.1.1)
+# EasyCopy 3 (v3.1.2)
 
 A small, **portable** file copier for Windows. It copies files and folders as
 fast as the disks allow, handles every error on the way, and always lets the copy go on, even when the
@@ -124,6 +124,9 @@ errors" off in the copy window makes EasyCopy3 ask about every error again.
 ---
 
 ## Recent changes
+
+(3.1.2):
+- Fixed: a whole CPU core was used while the mouse rested on a scroll bar.
 
 (3.1.1):
 - Select sources with the mouse: drag from an empty place in the list to draw a selection rectangle.
