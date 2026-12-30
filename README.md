@@ -1,4 +1,4 @@
-# EasyCopy 3 (v3.1.2)
+# EasyCopy 3 (v3.1.3)
 
 A small, **portable** file copier for Windows. It copies files and folders as
 fast as the disks allow, handles every error on the way, and always lets the copy go on, even when the
@@ -124,6 +124,14 @@ errors" off in the copy window makes EasyCopy3 ask about every error again.
 ---
 
 ## Recent changes
+
+(3.1.3):
+- Fixed: a file copied onto itself could be deleted.
+- Fixed: a folder copied to a target inside itself was copied into its own copy again and again.
+- Fixed: with "delete the source", a file could be lost when two sources with the same name went to the same target.
+- Fixed: with "delete the source", a source that changed while it was copied was deleted.
+- Fixed: with "delete the source", a source could be deleted before its copy was fully written to the disk.
+- Fixed: "even after errors" deleted the source of a cut-off copy that was not kept.
 
 (3.1.2):
 - Fixed: a whole CPU core was used while the mouse rested on a scroll bar.

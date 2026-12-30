@@ -78,6 +78,11 @@ Private Const FIND_FIRST_EX_LARGE_FETCH As Long = 2
 Private Const FORMAT_MESSAGE_FROM_SYSTEM As Long = &H1000
 Private Const FORMAT_MESSAGE_IGNORE_INSERTS As Long = &H200
 Private Const TICK_MS As Long = 50          'DoEvents at most this often while copying
+Private Const FILE_ID_INFO As Long = 18
+Private Const VOLUME_NAME_DOS As Long = 0
+Private Const VOLUME_NAME_GUID As Long = 1
+Private Const KEY_PRIME1 As Double = 2147483647#
+Private Const KEY_PRIME2 As Double = 2147483629#
 Private Const RUN_KINDS As Long = 11        'COPYERR_* kinds 1 to 11
 
 Private Type RN_FILETIME
@@ -105,6 +110,34 @@ Private Type RN_FILEDATA          'WIN32_FILE_ATTRIBUTE_DATA
   Written As RN_FILETIME
   SizeHigh As Long
   SizeLow As Long
+End Type
+
+Private Type RN_HANDLEDATA        'BY_HANDLE_FILE_INFORMATION
+  Attributes As Long
+  Created As RN_FILETIME
+  Accessed As RN_FILETIME
+  Written As RN_FILETIME
+  VolumeSerial As Long
+  SizeHigh As Long
+  SizeLow As Long
+  Links As Long
+  IndexHigh As Long
+  IndexLow As Long
+End Type
+
+Private Type RN_FILEID            'FILE_ID_INFO
+  SerialLow As Long
+  SerialHigh As Long
+  Id1 As Long
+  Id2 As Long
+  Id3 As Long
+  Id4 As Long
+End Type
+
+'A text's fingerprint (TextKey).
+Private Type RN_KEY
+  A As Long            '0 = a free place
+  B As Long
 End Type
 
 Private Type RN_LONGS
@@ -142,6 +175,9 @@ Private Declare Function RN_SetFileTime Lib "kernel32" Alias "SetFileTime" (ByVa
 Private Declare Function RN_WriteFile Lib "kernel32" Alias "WriteFile" (ByVal hFile As Long, ByVal lpBuffer As Long, ByVal nNumberOfBytesToWrite As Long, lpNumberOfBytesWritten As Long, ByVal lpOverlapped As Long) As Long
 Private Declare Function RN_SetFilePointerEx Lib "kernel32" Alias "SetFilePointerEx" (ByVal hFile As Long, ByVal liDistanceToMove As Currency, lpNewFilePointer As Currency, ByVal dwMoveMethod As Long) As Long
 Private Declare Function RN_CloseHandle Lib "kernel32" Alias "CloseHandle" (ByVal hObject As Long) As Long
+Private Declare Function RN_GetFileInformationByHandle Lib "kernel32" Alias "GetFileInformationByHandle" (ByVal hFile As Long, lpFileInformation As RN_HANDLEDATA) As Long
+Private Declare Function RN_GetFileInformationByHandleEx Lib "kernel32" Alias "GetFileInformationByHandleEx" (ByVal hFile As Long, ByVal FileInformationClass As Long, lpFileInformation As RN_FILEID, ByVal dwBufferSize As Long) As Long
+Private Declare Function RN_GetFinalPathNameByHandleW Lib "kernel32" Alias "GetFinalPathNameByHandleW" (ByVal hFile As Long, ByVal lpszFilePath As Long, ByVal cchFilePath As Long, ByVal dwFlags As Long) As Long
 Private Declare Function RN_GetTickCount Lib "kernel32" Alias "GetTickCount" () As Long
 Private Declare Function RN_GetVersion Lib "kernel32" Alias "GetVersion" () As Long
 Private Declare Function RN_FormatMessageW Lib "kernel32" Alias "FormatMessageW" (ByVal dwFlags As Long, ByVal lpSource As Long, ByVal dwMessageId As Long, ByVal dwLanguageId As Long, ByVal lpBuffer As Long, ByVal nSize As Long, ByVal Arguments As Long) As Long
@@ -152,10 +188,13 @@ Dim m_LogFolder As String          'its target folder
 Dim m_BytesBase As Currency        'RunBytesDone before the current file
 Dim m_LastTick As Long
 Dim m_Cancelled As Boolean         'Cancel job was answered
-Dim m_UseFindEx As Boolean
+Dim m_UseFindEx As Boolean         'Windows 7 or later
 Dim m_KindAnswer(1 To RUN_KINDS) As Long   'per COPYERR_* kind: the answer given for all of them, 0 = ask
 Dim m_AllAnswer As Long            'the error dialog's "all errors": that answer for every error that has it, 0 = ask
 Dim m_NoRename As Boolean          'this source's target is on another volume: no move by rename (T6.2)
+Dim m_Root As String               'what this source becomes: its target folder and name
+Dim m_Keys() As RN_KEY             'the targets that are the only copy of a file (NoteOnlyCopy)
+Dim m_KeyCount As Long
 
 '--- The job ---
 
@@ -187,6 +226,8 @@ Public Function RunJob() As Long
   For i = 1 To JobSourceCount
     If JobSources(i).Verify Then RunWithVerify = True
   Next
+  ReDim m_Keys(0 To 1023)
+  m_KeyCount = 0
   'Count first, so the progress has totals.
   RunCounting = True
   For i = 1 To JobSourceCount
@@ -220,6 +261,7 @@ Private Sub CopySource()
     Exit Sub
   End If
   dst = JoinPath(m_LogFolder, ItemName(src))
+  m_Root = dst
   Do
     If RN_GetFileAttributesExW(StrPtr(LongPath(src)), 0, info) <> 0 Then Exit Do
     ans = CopyAsk(m_Client, COPYERR_OPENSOURCE, src, 0, Err.LastDllError)
@@ -237,8 +279,9 @@ Private Sub CopySource()
 End Sub
 
 Private Sub CopyFolder(src As String, dst As String, ByVal Attributes As Long, Created As RN_FILETIME, Accessed As RN_FILETIME, Written As RN_FILETIME)
-  Dim list() As RN_ENTRY, n As Long, i As Long, ok As Boolean
+  Dim list() As RN_ENTRY, n As Long, i As Long, itself As Boolean
   If MakeFolder(dst) = False Then Exit Sub
+  itself = SameFile(src, dst)
   If ListFolder(src, list, n) = False Then Exit Sub
   For i = 1 To n
     If (list(i).Attributes And FILE_ATTRIBUTE_DIRECTORY) = 0 Then
@@ -251,6 +294,8 @@ Private Sub CopyFolder(src As String, dst As String, ByVal Attributes As Long, C
       If (list(i).Attributes And FILE_ATTRIBUTE_DIRECTORY) <> 0 Then
         If (list(i).Attributes And FILE_ATTRIBUTE_REPARSE_POINT) <> 0 Then
           WriteLog ("Not followed (a folder link): " & JoinPath(src, list(i).Name))
+        ElseIf SameFile(JoinPath(src, list(i).Name), m_Root) Then
+          WriteLog ("Not copied into itself (the target): " & JoinPath(src, list(i).Name))
         Else
           CopyFolder JoinPath(src, list(i).Name), JoinPath(dst, list(i).Name), list(i).Attributes, list(i).Created, list(i).Accessed, list(i).Written
           If RunStop Or m_Cancelled Then Exit Sub
@@ -258,6 +303,7 @@ Private Sub CopyFolder(src As String, dst As String, ByVal Attributes As Long, C
       End If
     Next
   End If
+  If itself Then Exit Sub
   SetFolderInfo dst, Attributes, Created, Accessed, Written
   If m_Src.DeleteSource Then DeleteSourceFolder src
 End Sub
@@ -279,7 +325,18 @@ Private Sub CopyFile(src As String, dst As String, Entry As RN_ENTRY)
           SkipFile Entry
           Exit Sub
         End If
-      ElseIf m_Src.Overwrite = False Then
+      End If
+      If SameFile(src, dst) Then
+        WriteLog ("Not copied (the source and the target are the same file): " & src)
+        SkipFile Entry
+        Exit Sub
+      End If
+      If OnlyCopy(dst) Or OnlyCopy(TempName(dst)) Then
+        NoteError src, "not copied, the target (or its temporary file) is the only copy of another file of this job (its source is deleted)"
+        SkipFile Entry
+        Exit Sub
+      End If
+      If (m_Src.OnlyNewer = False) And (m_Src.Overwrite = False) Then
         ans = RunError(COPYERR_TARGETEXISTS, dst, 0, 0)
         If ans = COPYANSWER_CANCELJOB Then
           m_Cancelled = True
@@ -298,7 +355,7 @@ Private Sub CopyFile(src As String, dst As String, Entry As RN_ENTRY)
     If RunStop Or m_Cancelled Then Exit Sub
   End If
   RunVerifyDone = 0
-  Call CopyOneFile(src, dst, m_Client, m_Src.ResetAttributes, r, m_Src.Verify)
+  Call CopyOneFile(src, dst, m_Client, m_Src.ResetAttributes, r, m_Src.Verify, m_Src.DeleteSource)
   If (r.Status = COPYRESULT_STOPPED) Or (r.Status = COPYRESULT_CANCELLED) Then
     'Not done: the progress stays where the file was given up.
     If r.Status = COPYRESULT_STOPPED Then RunStop = True Else m_Cancelled = True
@@ -316,7 +373,7 @@ Private Sub CopyFile(src As String, dst As String, Entry As RN_ENTRY)
   Select Case r.Status
     Case COPYRESULT_DONE
       RunFilesCopied = (RunFilesCopied + 1)
-      If m_Src.DeleteSource And ((r.VerifyFailed = False) Or m_Src.DeleteAfterErrors) Then DeleteSourceFile src
+      If m_Src.DeleteSource And ((r.VerifyFailed = False) Or m_Src.DeleteAfterErrors) Then RemoveSource src, dst, r
     Case COPYRESULT_CUTOFF
       RunFilesCopied = (RunFilesCopied + 1)
       RunFilesCutOff = (RunFilesCutOff + 1)
@@ -325,7 +382,7 @@ Private Sub CopyFile(src As String, dst As String, Entry As RN_ENTRY)
       Else
         WriteLog ("Cut off at " & Bytes(r.Copied) & " of " & Bytes(r.Size) & " bytes (" & Bytes(r.Lost) & " lost): " & src)
       End If
-      If m_Src.DeleteSource And m_Src.DeleteAfterErrors Then DeleteSourceFile src
+      If m_Src.DeleteSource And m_Src.DeleteAfterErrors And (r.KeptOld = False) Then RemoveSource src, dst, r
     Case COPYRESULT_SKIPPED
       RunFilesSkipped = (RunFilesSkipped + 1)
     Case COPYRESULT_CANCELLED
@@ -341,6 +398,13 @@ Private Sub SkipFile(Entry As RN_ENTRY)
   RunFilesSkipped = (RunFilesSkipped + 1)
   RunBytesDone = (m_BytesBase + (Entry.Size * Passes(m_Src.Verify)))
   Tick False
+End Sub
+
+'A failure without a question: there is only one thing to do.
+Private Sub NoteError(Path As String, Text As String)
+  RunErrors = (RunErrors + 1)
+  RunLastError = (Path & ": " & Text)
+  WriteLog RunLastError
 End Sub
 
 '"Delete source after" (T6.2): moves the source file into the target with a rename (MoveFileExW without
@@ -370,6 +434,7 @@ Private Function MoveSourceFile(src As String, dst As String, Entry As RN_ENTRY)
     Exit Function
   End If
   MoveSourceFile = True
+  NoteOnlyCopy dst
   If m_Src.ResetAttributes Then
     Do
       If RN_SetFileAttributesW(StrPtr(d), FILE_ATTRIBUTE_NORMAL) <> 0 Then Exit Do
@@ -390,6 +455,7 @@ End Function
 Private Sub CountSource(Src As JOB_SOURCE)
   Dim p As String, info As RN_FILEDATA
   p = StripSlash(Src.Path)
+  m_Root = JoinPath(StripSlash(Src.Target), ItemName(p))
   If RN_GetFileAttributesExW(StrPtr(LongPath(p)), 0, info) = 0 Then Exit Sub
   If (info.Attributes And FILE_ATTRIBUTE_DIRECTORY) <> 0 Then
     CountFolder p, Src.Subfolders, Src.Verify
@@ -405,14 +471,15 @@ Private Function Passes(ByVal Verify As Boolean) As Long
 End Function
 
 Private Sub CountFolder(Path As String, ByVal Subfolders As Boolean, ByVal Verify As Boolean)
-  Dim list() As RN_ENTRY, n As Long, i As Long
+  Dim list() As RN_ENTRY, n As Long, i As Long, p As String
   If ListFolderQuiet(Path, list, n) = False Then Exit Sub
   For i = 1 To n
     If (list(i).Attributes And FILE_ATTRIBUTE_DIRECTORY) = 0 Then
       RunFilesTotal = (RunFilesTotal + 1)
       RunBytesTotal = (RunBytesTotal + (list(i).Size * Passes(Verify)))
     ElseIf Subfolders And ((list(i).Attributes And FILE_ATTRIBUTE_REPARSE_POINT) = 0) Then
-      CountFolder JoinPath(Path, list(i).Name), True, Verify
+      p = JoinPath(Path, list(i).Name)
+      If SameFile(p, m_Root) = False Then CountFolder p, True, Verify
       If RunStop Then Exit Sub
     End If
   Next
@@ -561,18 +628,37 @@ End Sub
 
 '--- Delete source ---
 
-Private Sub DeleteSourceFile(src As String)
+'After a file was copied to dst (r). A source that is not what it was when its copy began (another program writes it) stays.
+Private Sub RemoveSource(src As String, dst As String, r As COPY_RESULT)
+  Dim cur As RN_FILEDATA
+  If RN_GetFileAttributesExW(StrPtr(LongPath(src)), 0, cur) <> 0 Then
+    If (SizeOf(cur.SizeLow, cur.SizeHigh) <> r.Size) Or (FileTimeValue(cur.Written) <> r.Written) Then
+      NoteError src, "changed while it was copied, not deleted"
+      Exit Sub
+    End If
+  End If
+  If DeleteSourceFile(src) Then NoteOnlyCopy dst
+End Sub
+
+'Returns True when the file is gone (another program may have deleted it).
+Private Function DeleteSourceFile(src As String) As Boolean
   Dim p As String, a As Long, ans As Long
   p = LongPath(src)
   Do
     a = RN_GetFileAttributesW(StrPtr(p))
     If (a <> INVALID_FILE_ATTRIBUTES) And ((a And FILE_ATTRIBUTE_READONLY) <> 0) Then Call RN_SetFileAttributesW(StrPtr(p), (a And (Not FILE_ATTRIBUTE_READONLY)))
-    If RN_DeleteFileW(StrPtr(p)) <> 0 Then Exit Sub
+    If RN_DeleteFileW(StrPtr(p)) <> 0 Then
+      DeleteSourceFile = True
+      Exit Function
+    End If
     ans = RunError(COPYERR_DELETE, src, 0, Err.LastDllError)
     If ans = COPYANSWER_CANCELJOB Then m_Cancelled = True
-    If ans <> COPYANSWER_RETRY Then Exit Sub
+    If ans <> COPYANSWER_RETRY Then
+      DeleteSourceFile = (RN_GetFileAttributesW(StrPtr(p)) = INVALID_FILE_ATTRIBUTES)
+      Exit Function
+    End If
   Loop
-End Sub
+End Function
 
 'Removes a source folder if it is empty now. A folder that still has files (not copied, or errors) stays,
 'and that is not a failure.
@@ -589,6 +675,173 @@ Private Sub DeleteSourceFolder(src As String)
     If ans = COPYANSWER_CANCELJOB Then m_Cancelled = True
     If ans <> COPYANSWER_RETRY Then Exit Sub
   Loop
+End Sub
+
+'--- The same file ---
+
+'True if both paths lead to one file or folder (also through links, hard links, shares and other drive letters).
+Private Function SameFile(A As String, B As String) As Boolean
+  Dim ha As Long, hb As Long
+  If SameText(A, B) Then      'some file systems have no numbers
+    SameFile = True
+    Exit Function
+  End If
+  ha = RN_CreateFileW(StrPtr(LongPath(A)), 0, FILE_SHARE_ALL, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0)
+  If ha = INVALID_HANDLE_VALUE Then Exit Function
+  hb = RN_CreateFileW(StrPtr(LongPath(B)), 0, FILE_SHARE_ALL, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0)
+  If hb <> INVALID_HANDLE_VALUE Then
+    SameFile = SameHandles(ha, hb)
+    Call RN_CloseHandle(hb)
+  End If
+  Call RN_CloseHandle(ha)
+End Function
+
+'By volume and file number. The files of a cloned disk have the same numbers as the original's: the volumes' own names tell
+'them apart (a share has none, and Windows before 7 is not asked). A server that gives no numbers: by the final paths.
+Private Function SameHandles(ByVal ha As Long, ByVal hb As Long) As Boolean
+  Dim a As RN_FILEID, b As RN_FILEID, c As RN_HANDLEDATA, d As RN_HANDLEDATA, s As String, t As String, same As Boolean
+  If m_UseFindEx Then
+    'Windows 8 and later, and only where the file system has them.
+    If RN_GetFileInformationByHandleEx(ha, FILE_ID_INFO, a, LenB(a)) <> 0 Then same = (RN_GetFileInformationByHandleEx(hb, FILE_ID_INFO, b, LenB(b)) <> 0)
+  End If
+  If same Then
+    If (a.SerialLow <> b.SerialLow) Or (a.SerialHigh <> b.SerialHigh) Then Exit Function
+    If (a.Id1 <> b.Id1) Or (a.Id2 <> b.Id2) Or (a.Id3 <> b.Id3) Or (a.Id4 <> b.Id4) Then Exit Function
+    same = ((a.Id1 <> 0) Or (a.Id2 <> 0) Or (a.Id3 <> 0) Or (a.Id4 <> 0))
+    If (a.Id1 = -1) And (a.Id2 = -1) And (a.Id3 = -1) And (a.Id4 = -1) Then same = False
+  Else
+    If RN_GetFileInformationByHandle(ha, c) <> 0 Then same = (RN_GetFileInformationByHandle(hb, d) <> 0)
+    If same Then
+      If (c.VolumeSerial <> d.VolumeSerial) Or (c.IndexLow <> d.IndexLow) Or (c.IndexHigh <> d.IndexHigh) Then Exit Function
+      same = HasNumber(c)
+    End If
+  End If
+  'same: there are numbers, and they are equal.
+  If same = False Then
+    s = FinalPath(ha, VOLUME_NAME_DOS)
+    SameHandles = ((Len(s) > 0) And SameText(s, FinalPath(hb, VOLUME_NAME_DOS)))
+    Exit Function
+  End If
+  s = FinalPath(ha, VOLUME_NAME_GUID)
+  t = FinalPath(hb, VOLUME_NAME_GUID)
+  SameHandles = True
+  If (Len(s) > 0) And (Len(t) > 0) Then SameHandles = (StrComp(Left$(s, InStr(s, "}")), Left$(t, InStr(t, "}")), vbTextCompare) = 0)
+End Function
+
+'The same path as written: upper and lower case A to Z are the same, nothing else is. (vbTextCompare takes more letters as the same
+'than the file systems do.)
+Private Function SameText(A As String, B As String) As Boolean
+  Dim i As Long, c As Long, d As Long
+  If Len(A) <> Len(B) Then Exit Function
+  For i = 1 To Len(A)
+    c = AscW(Mid$(A, i, 1))
+    d = AscW(Mid$(B, i, 1))
+    If c <> d Then
+      If (c >= 97) And (c <= 122) Then c = (c - 32)
+      If (d >= 97) And (d <= 122) Then d = (d - 32)
+      If c <> d Then Exit Function
+    End If
+  Next
+  SameText = True
+End Function
+
+'0 and -1 are not numbers of a file.
+Private Function HasNumber(d As RN_HANDLEDATA) As Boolean
+  HasNumber = (((d.IndexLow <> 0) Or (d.IndexHigh <> 0)) And ((d.IndexLow <> -1) Or (d.IndexHigh <> -1)))
+End Function
+
+Private Function FinalPath(ByVal h As Long, ByVal Kind As Long) As String
+  Dim s As String, n As Long
+  If m_UseFindEx = False Then Exit Function
+  s = String$(32768, vbNullChar)
+  n = RN_GetFinalPathNameByHandleW(h, StrPtr(s), 32767, Kind)
+  If (n > 0) And (n < 32767) Then FinalPath = Left$(s, n)
+End Function
+
+'A text that is the same for every path to one file, "" if there is none. (The files of a cloned disk share theirs with the
+'original's.)
+Private Function FileId(Path As String) As String
+  Dim h As Long, d As RN_HANDLEDATA
+  h = RN_CreateFileW(StrPtr(LongPath(Path)), 0, FILE_SHARE_ALL, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0)
+  If h = INVALID_HANDLE_VALUE Then Exit Function
+  '(Not FILE_ID_INFO: a share may not have it, and its numbers are others.)
+  If RN_GetFileInformationByHandle(h, d) <> 0 Then
+    If HasNumber(d) Then FileId = (d.VolumeSerial & " " & d.IndexLow & " " & d.IndexHigh)
+  End If
+  Call RN_CloseHandle(h)
+End Function
+
+'--- Targets that are the only copy ---
+
+'dst now holds a file whose source is gone. Kept by name, and by the file's own number: one target folder may
+'be written in two ways (a share, a link).
+Private Sub NoteOnlyCopy(dst As String)
+  Dim s As String
+  AddKey ("=" & dst)
+  s = FileId(dst)
+  If Len(s) > 0 Then AddKey ("#" & s)
+End Sub
+
+'True if the existing target dst is such a file.
+Private Function OnlyCopy(dst As String) As Boolean
+  Dim s As String
+  If m_KeyCount = 0 Then Exit Function
+  OnlyCopy = HasKey("=" & dst)
+  If OnlyCopy Then Exit Function
+  s = FileId(dst)
+  If Len(s) > 0 Then OnlyCopy = HasKey("#" & s)
+End Function
+
+'A fingerprint of a text, 62 bits; a letter A to Z counts the same in both cases. (The Doubles hold whole numbers below 2^53.)
+Private Function TextKey(Text As String) As RN_KEY
+  Dim a As Double, b As Double, c As Long, i As Long
+  a = 1
+  b = 7
+  For i = 1 To Len(Text)
+    c = (AscW(Mid$(Text, i, 1)) And &HFFFF&)
+    If (c >= 97) And (c <= 122) Then c = (c - 32)
+    a = ((a * 65599#) + c)
+    a = (a - (Int(a / KEY_PRIME1) * KEY_PRIME1))
+    b = ((b * 131071#) + c)
+    b = (b - (Int(b / KEY_PRIME2) * KEY_PRIME2))
+  Next
+  If a < 1 Then a = 1
+  TextKey.A = CLng(a)
+  TextKey.B = CLng(b)
+End Function
+
+'Where Key is in m_Keys, or the free place for it.
+Private Function KeyPlace(Key As RN_KEY) As Long
+  Dim n As Long, i As Long
+  n = (UBound(m_Keys) + 1)
+  i = (Key.A Mod n)
+  Do While m_Keys(i).A <> 0
+    If (m_Keys(i).A = Key.A) And (m_Keys(i).B = Key.B) Then Exit Do
+    i = (i + 1)
+    If i = n Then i = 0
+  Loop
+  KeyPlace = i
+End Function
+
+Private Function HasKey(Text As String) As Boolean
+  HasKey = (m_Keys(KeyPlace(TextKey(Text))).A <> 0)
+End Function
+
+Private Sub AddKey(Text As String)
+  Dim i As Long, k As RN_KEY, old() As RN_KEY
+  If (m_KeyCount * 2) > UBound(m_Keys) Then
+    old = m_Keys
+    ReDim m_Keys(0 To (((UBound(old) + 1) * 2) - 1))
+    For i = 0 To UBound(old)
+      If old(i).A <> 0 Then m_Keys(KeyPlace(old(i))) = old(i)
+    Next
+  End If
+  k = TextKey(Text)
+  i = KeyPlace(k)
+  If m_Keys(i).A = 0 Then
+    m_Keys(i) = k
+    m_KeyCount = (m_KeyCount + 1)
+  End If
 End Sub
 
 '--- The client's calls ---
