@@ -131,7 +131,7 @@ errors" off in the copy window makes EasyCopy3 ask about every error again.
 - Fixed: with "delete the source", a file could be lost when two sources with the same name went to the same target.
 - Fixed: with "delete the source", a source that changed while it was copied was deleted.
 - Fixed: with "delete the source", a source could be deleted before its copy was fully written to the disk.
-- Fixed: "even after errors" deleted the source of a cut-off copy that was not kept.
+- Fixed: with "even after errors", the source was also deleted when its cut-off copy was thrown away because the existing target file was kept.
 
 (3.1.2):
 - Fixed: a whole CPU core was used while the mouse rested on a scroll bar.
